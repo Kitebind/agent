@@ -50,7 +50,9 @@ pub(crate) fn render_snippet(host: &str, upstream: &str, listen: &str, exempt: &
         out.push_str(&format!("\t@kb_needs_auth not path {}\n", exempt.join(" ")));
         out.push_str(&format!("\tforward_auth @kb_needs_auth {listen} {{\n\t\turi /\n\t}}\n"));
     }
-    out.push_str(&format!("\treverse_proxy {upstream}\n}}\n"));
+    out.push_str(&format!("\treverse_proxy {upstream}\n"));
+    out.push_str("\theader {\n\t\tStrict-Transport-Security \"max-age=31536000; includeSubDomains\"\n\t\tX-Content-Type-Options nosniff\n\t\tReferrer-Policy strict-origin-when-cross-origin\n\t\t-Server\n\t}\n");
+    out.push_str("}\n");
     out
 }
 
@@ -268,6 +270,41 @@ pub fn cmd_disable(flags: &HashMap<String, String>) -> Result<(), String> {
 }
 
 
+
+/// Resolve simple `import` globs from a Caddyfile (e.g. `/etc/kitebind/caddy/*.caddy`) to files.
+fn imported_files(caddy_text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in caddy_text.lines() {
+        let l = line.trim();
+        let Some(pattern) = l.strip_prefix("import ").map(|p| p.trim()) else { continue };
+        if pattern.starts_with('(') || pattern.is_empty() { continue; }
+        if let Some((dir, file_pat)) = pattern.rsplit_once('/') {
+            if !file_pat.contains('*') { let p = PathBuf::from(pattern); if p.is_file() { out.push(p); } continue; }
+            let (pre, post) = file_pat.split_once('*').unwrap_or((file_pat, ""));
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with(pre.trim_start_matches('*')) && name.ends_with(post) { out.push(e.path()); }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `Some(where)` when the host already has a site block — in the Caddyfile itself or in any imported snippet.
+pub(crate) fn host_defined_elsewhere(caddyfile: &str, caddy_text: &str, host: &str, own_dir: &str) -> Option<String> {
+    if caddyfile_defines_site(caddy_text, host) { return Some(caddyfile.to_string()); }
+    let own = Path::new(own_dir);
+    for f in imported_files(caddy_text) {
+        if f.parent() == Some(own) { continue; } // our own managed snippets are not "elsewhere"
+        if let Ok(text) = fs::read_to_string(&f) {
+            if caddyfile_defines_site(&text, host) { return Some(f.display().to_string()); }
+        }
+    }
+    None
+}
+
 /// One site the console wants behind the Kitebind check (comes from the signed bundle).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Site {
@@ -303,7 +340,7 @@ pub fn apply_managed_sites(sites: &[Site], caddyfile: &str, snippets: &str, dry:
         let host = match clean_host(&site.host) { Some(h) => h, None => { notes.push(format!("skipped '{}': not a valid host", site.host)); continue; } };
         let upstream = match clean_upstream(&site.upstream) { Some(u) => u, None => { notes.push(format!("skipped {host}: upstream '{}' is not HOST:PORT", site.upstream)); continue; } };
         let listen = clean_upstream(&site.listen).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
-        if caddyfile_defines_site(&original_caddy, &host) { notes.push(format!("{host} is already defined in {caddyfile} — left alone")); continue; }
+        if let Some(where_) = host_defined_elsewhere(caddyfile, &original_caddy, &host, snippets) { notes.push(format!("{host} is already defined in {where_} — left alone")); continue; }
         let file = snippets_dir.join(format!("{host}.caddy"));
         // never overwrite a snippet we did not write (not in the manifest)
         if file.exists() && !managed.contains(&host) {
@@ -448,6 +485,21 @@ mod tests {
         let s = Site { host: "mine.example".into(), upstream: "127.0.0.1:3000".into(), exempt: vec![], listen: "127.0.0.1:9320".into() };
         let notes = apply_managed_sites(&[s], caddy.to_str().unwrap(), snip.to_str().unwrap(), true).unwrap();
         assert!(notes.iter().any(|n| n.contains("already defined")), "{notes:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snippet_has_baseline_headers_and_imports_are_scanned_for_duplicates() {
+        let s = render_snippet("h.example", "127.0.0.1:3000", "127.0.0.1:9320", &[]);
+        assert!(s.contains("Strict-Transport-Security") && s.contains("-Server"));
+        let dir = std::env::temp_dir().join(format!("kite-dup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("site")).unwrap();
+        fs::write(dir.join("site").join("o.caddy"), "other.example {\n\treverse_proxy 127.0.0.1:1\n}\n").unwrap();
+        let text = format!("import {}/*.caddy\n", dir.join("site").display());
+        assert!(host_defined_elsewhere("/etc/caddy/Caddyfile", &text, "other.example", "/tmp/not-ours").is_some());
+        assert!(host_defined_elsewhere("/etc/caddy/Caddyfile", &text, "new.example", "/tmp/not-ours").is_none());
+        assert!(host_defined_elsewhere("/etc/caddy/Caddyfile", &text, "other.example", dir.join("site").to_str().unwrap()).is_none(), "own managed snippets do not count as elsewhere");
         let _ = fs::remove_dir_all(&dir);
     }
 

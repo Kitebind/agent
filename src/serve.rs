@@ -253,7 +253,16 @@ impl State {
             }
             Verdict::Challenge(s) => {
                 if self.site_key.is_empty() || self.secret.is_empty() || req.method != "GET" { return Response::text(s, "This request needs a bot check."); }
-                Response { status: 403, headers: vec![], kind: "text/html; charset=utf-8", body: challenge_page(&self.ctx.url, &self.site_key) }
+                let host: String = req.host.chars().filter(|c| c.is_ascii_alphanumeric() || ".-:".contains(*c)).take(80).collect();
+                Response {
+                    status: 403,
+                    headers: vec![
+                        ("Cache-Control".into(), "no-store".into()),
+                        ("X-Kitebind-Challenge".into(), "1".into()),
+                    ],
+                    kind: "text/html; charset=utf-8",
+                    body: challenge_page(&self.ctx.url, &self.site_key, &host),
+                }
             }
         }
     }
@@ -271,13 +280,48 @@ fn random_id() -> Option<String> {
     Some(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-fn challenge_page(url: &str, site_key: &str) -> String {
-    format!(r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>One quick check</title>
-<style>body{{font:16px/1.5 system-ui,sans-serif;color:#0d1117;max-width:440px;margin:12vh auto;padding:0 20px}}h1{{font-size:28px;margin:0 0 8px}}p{{color:#525c6b;margin:0 0 24px}}</style>
-<h1>One quick check</h1><p>Tick the box to continue to the site.</p><div id="c"></div><noscript>Turn on JavaScript to continue.</noscript>
+fn challenge_page(url: &str, site_key: &str, host: &str) -> String {
+    // Cloudflare-style interstitial: a spinning "checking your browser" screen that solves the
+    // proof-of-work automatically and forwards to the site; the tick box appears only if it stalls.
+    let esc = |v: &str| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!(r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Checking your browser…</title>
+<style>
+:root{{color-scheme:light dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#fff;color:#0d1117;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}}
+main{{width:100%;max-width:420px;padding:32px 24px;text-align:center}}
+.spin{{width:44px;height:44px;margin:0 auto 22px;border:4px solid rgba(140,148,166,.28);border-top-color:#0c5c33;border-radius:50%;animation:spin .9s linear infinite}}
+@keyframes spin{{to{{transform:rotate(360deg)}}}}
+h1{{font-size:20px;font-weight:600;margin:0 0 8px}}
+.host{{font-weight:500;margin-bottom:14px;font-size:14px;overflow-wrap:anywhere}}
+p{{margin:0;color:#525c6b;font-size:14px}}
+#c{{display:none;margin-top:18px;justify-content:center}}
+#c.show{{display:flex}}
+noscript{{display:block;margin-top:16px;color:#99210f;font-size:14px}}
+footer{{margin-top:26px;color:#8a94a6;font-size:12px}}
+@media (prefers-color-scheme:dark){{body{{background:#0d1117;color:#e6edf3}}.host{{color:#e6edf3}}p{{color:#8b949e}}.spin{{border-color:rgba(139,148,158,.25);border-top-color:#3fb950}}footer{{color:#6e7681}}}}
+</style></head>
+<body><main>
+<div class="spin" role="progressbar" aria-label="Checking your browser"></div>
+<h1>Checking your browser</h1>
+<div class="host">{host}</div>
+<p id="sub">Verifying you are human. This may take a few seconds.</p>
+<div id="c" aria-live="polite"></div>
+<noscript>Turn on JavaScript to continue.</noscript>
+<footer>Kitebind · security check</footer>
+</main>
 <script src="{url}/challenge/v1/api.js"></script>
-<script>kitebind.render("#c",{{sitekey:"{site_key}",action:"gate",callback:function(t){{if(t)location.replace("{VERIFY_PATH}?token="+encodeURIComponent(t)+"&to="+encodeURIComponent(location.pathname+location.search))}}}})</script></html>"##)
+<script>
+(function () {{
+  var done = false, box = document.getElementById("c"), sub = document.getElementById("sub");
+  var to = encodeURIComponent(location.pathname + location.search);
+  function finish(t) {{ if (!t || done) return; done = true; location.replace("{verify}?token=" + encodeURIComponent(t) + "&to=" + to); }}
+  kitebind.render("#c", {{ sitekey: "{site_key}", action: "gate", auto: true, callback: finish }});
+  setTimeout(function () {{ if (done) return; box.classList.add("show"); sub.textContent = "The check is taking longer than usual. Tick the box below to continue."; }}, 7000);
+}})();
+</script></body></html>"##, host = esc(host), url = esc(url), site_key = esc(site_key), verify = VERIFY_PATH)
 }
+
 
 struct Response {
     status: u16,
@@ -473,6 +517,16 @@ mod tests {
         s.passes.lock().unwrap().insert("abc".into(), (Instant::now(), "203.0.113.5".parse().unwrap()));
         assert_eq!(decide(&s, &req("/signup", "203.0.113.5", &[("cookie", "x=1; kb_pass=abc")])), Verdict::Allow);
         assert_eq!(decide(&s, &req("/signup", "203.0.113.6", &[("cookie", "kb_pass=abc")])), Verdict::Challenge(403));
+    }
+    #[test]
+    fn challenge_page_is_a_self_solving_interstitial() {
+        let page = challenge_page("https://staging.kitebind.dev", "kbs_demo", "acme.example");
+        assert!(page.contains("Checking your browser") && page.contains("@keyframes spin"), "spinner interstitial");
+        assert!(page.contains("auto: true"), "solves automatically without a click");
+        assert!(page.contains("&lt;script&gt;") == false && page.contains("acme.example"), "host shown");
+        assert!(page.contains("/challenge/v1/api.js") && page.contains("verify?token="), "widget + verify redirect");
+        let evil = challenge_page("https://k.test", "kbs_demo", "<b>x</b>");
+        assert!(!evil.contains("<b>x</b>"), "host is escaped");
     }
     #[test]
     fn redirects_stay_on_the_site() {

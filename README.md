@@ -75,8 +75,10 @@ kite sync && kite serve --tenant acme
 - The visitor's address is the last `X-Forwarded-For` entry, the one your proxy wrote. `CF-Connecting-IP` counts only when that entry is a
   Cloudflare address from the signed bundle. Keep the port private: anyone who can reach it can claim any address.
 - Rate limits and bot check passes are kept in memory, per agent.
-- For rules with the action `challenge`, set `KITEBIND_CHALLENGE_SITE_KEY` and `KITEBIND_CHALLENGE_SECRET` in the environment. Visitors get a
-  one-tick check and then a 30-minute pass tied to their address. Without these, such requests are refused.
+- For rules with the action `challenge`, set `KITEBIND_CHALLENGE_SITE_KEY` and `KITEBIND_CHALLENGE_SECRET` in the environment. Visitors see a
+  Cloudflare-style "Checking your browser" interstitial: a spinner while the proof-of-work solves itself (no click needed), then a 30-minute
+  pass tied to their address. If it stalls (slow device, old browser) a tick box appears after 7 seconds. Without the two variables, such
+  requests are refused.
 - Counters (`req.total`, `req.blocked`, `waf.hit.<group>`) go to the control plane every minute. Logs contain addresses and paths, never queries.
 
 This repository holds no firewall patterns: they arrive in the signed bundle as `waf_rules`, and `tenants[].waf` selects the ones to use.

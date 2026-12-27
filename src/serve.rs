@@ -11,6 +11,7 @@ use std::{env, fs, thread};
 
 use serde_json::{json, Value};
 
+use crate::setup::{apply_managed_sites, Site};
 use crate::{bucket_scope_key, cidr_contains, classify_ip, cmd_sync, now_iso, rule_matches, valid_private_mode, verify_bundle, waf, Ctx, VerifyOutcome, VERSION};
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:9320";
@@ -29,6 +30,8 @@ pub struct Policy {
     version: u64,
     /// Public bot-check site keys from the signed bundle: (site_key, allowed domains).
     challenge_sites: Vec<(String, Vec<String>)>,
+    /// Sites (host + upstream) the console asked the agent to put behind forward_auth.
+    sites: Vec<Site>,
 }
 
 impl Policy {
@@ -48,6 +51,16 @@ impl Policy {
                     let key = c.get("site_key").and_then(|k| k.as_str()).unwrap_or("").to_string();
                     let domains: Vec<String> = c.get("domains").and_then(|d| d.as_array()).map(|d| d.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
                     (!key.is_empty() && !domains.is_empty()).then_some((key, domains))
+                }).collect()
+            }).unwrap_or_default(),
+            sites: tenant.get("sites").and_then(|v| v.as_array()).map(|a| {
+                a.iter().filter_map(|x| {
+                    Some(Site {
+                        host: x.get("host")?.as_str()?.to_string(),
+                        upstream: x.get("upstream")?.as_str()?.to_string(),
+                        exempt: x.get("exempt").and_then(|e| e.as_array()).map(|e| e.iter().filter_map(|p| p.as_str().map(String::from)).collect()).unwrap_or_default(),
+                        listen: x.get("listen").and_then(|l| l.as_str()).unwrap_or("127.0.0.1:9320").to_string(),
+                    })
                 }).collect()
             }).unwrap_or_default(),
         })
@@ -443,6 +456,9 @@ pub fn cmd_serve(ctx: &Ctx, flags: &HashMap<String, String>) -> Result<(), Strin
     if !listener.local_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) {
         eprintln!("kite: warning: {listen} is reachable from other machines, which could then forge visitor addresses. Allow only your proxy.");
     }
+    let caddyfile = flags.get("caddyfile").cloned().or_else(|| env::var("KITEBIND_CADDYFILE").ok()).unwrap_or_else(|| "/etc/caddy/Caddyfile".to_string());
+    let snippets = flags.get("snippets").cloned().or_else(|| env::var("KITEBIND_SNIPPETS").ok()).unwrap_or_else(|| "/etc/kitebind/agent".to_string());
+    let manage_caddy = !flags.contains_key("no-caddy");
     let state = Arc::new(State {
         ctx: ctx.clone(),
         slug: slug.clone(),
@@ -458,23 +474,36 @@ pub fn cmd_serve(ctx: &Ctx, flags: &HashMap<String, String>) -> Result<(), Strin
     let bg = state.clone();
     thread::spawn(move || {
         let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
-        let mut applied = bg.policy.read().unwrap().version;
+        let mut applied = 0u64;
+        let mut last_sites = String::from("\u{0}");
         let mut reported = Instant::now();
         loop {
-            thread::sleep(Duration::from_secs(5));
-            if reported.elapsed().as_secs() >= 60 { report(&bg, &client); reported = Instant::now(); }
             // cheap conditional GET (ETag): a 304 costs nothing; a change is picked up on the next pass
             let _ = cmd_sync(&bg.ctx, false);
             // a bad or missing bundle never replaces the one in use
             match Policy::load(&bg.ctx, &bg.slug) {
-                Ok(p) if p.version != applied => {
-                    eprintln!("kite: bundle v{} applied (was v{})", p.version, applied);
-                    applied = p.version;
-                    *bg.policy.write().unwrap() = Arc::new(p);
+                Ok(p) => {
+                    if p.version != applied {
+                        if applied != 0 { eprintln!("kite: bundle v{} applied (was v{})", p.version, applied); }
+                        applied = p.version;
+                        let sites = p.sites.clone();
+                        *bg.policy.write().unwrap() = Arc::new(p);
+                        if manage_caddy {
+                            let key = serde_json::to_string(&sites).unwrap_or_default();
+                            if key != last_sites {
+                                last_sites = key;
+                                match apply_managed_sites(&sites, &caddyfile, &snippets, false) {
+                                    Ok(notes) => for n in notes { eprintln!("kite: proxy config: {n}"); },
+                                    Err(e) => eprintln!("kite: proxy config: {e}"),
+                                }
+                            }
+                        }
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => eprintln!("kite: keeping the current rules: {e}"),
             }
+            if reported.elapsed().as_secs() >= 60 { report(&bg, &client); reported = Instant::now(); }
+            thread::sleep(Duration::from_secs(5));
         }
     });
 
@@ -583,6 +612,19 @@ mod tests {
         assert_eq!(p.site_key_for("example.org").as_deref(), Some("kbs_demo123"));
         assert_eq!(p.site_key_for("evil.example.net"), None);
         assert_eq!(p.site_key_for("notdemo.example"), None);
+    }
+    #[test]
+    fn sites_come_from_the_bundle() {
+        let bundle = json!({
+            "version": 9, "ttl_seconds": 300, "ingress": {"default_private_ip_mode": "audit"}, "waf_rules": [],
+            "tenants": [{"slug": "acme", "policies": [], "rate_limits": [],
+                "sites": [{"host": "shop.example", "upstream": "127.0.0.1:3000", "exempt": ["/healthz"], "listen": "127.0.0.1:9320"}]}]
+        });
+        let p = Policy::from_bundle(&bundle, "acme").unwrap();
+        assert_eq!(p.sites.len(), 1);
+        assert_eq!(p.sites[0].host, "shop.example");
+        assert_eq!(p.sites[0].upstream, "127.0.0.1:3000");
+        assert_eq!(p.sites[0].exempt, vec!["/healthz".to_string()]);
     }
     #[test]
     fn redirects_stay_on_the_site() {

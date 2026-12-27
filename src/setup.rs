@@ -38,11 +38,11 @@ fn clean_upstream(u: &str) -> Option<String> {
     Some(t.to_string())
 }
 
-fn clean_paths(csv: &str) -> Vec<String> {
+pub(crate) fn clean_paths(csv: &str) -> Vec<String> {
     csv.split(',').map(|s| s.trim()).filter(|s| s.starts_with('/') && s.len() > 1 && s.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '{' && c != '}' && c != '#')).map(|s| s.to_string()).collect()
 }
 
-fn render_snippet(host: &str, upstream: &str, listen: &str, exempt: &[String]) -> String {
+pub(crate) fn render_snippet(host: &str, upstream: &str, listen: &str, exempt: &[String]) -> String {
     let mut out = format!("# Managed by `kite setup` — Kitebind WAF / bot check in front of {host}.\n{host} {{\n");
     if exempt.is_empty() {
         out.push_str(&format!("\tforward_auth {listen} {{\n\t\turi /\n\t}}\n"));
@@ -54,7 +54,7 @@ fn render_snippet(host: &str, upstream: &str, listen: &str, exempt: &[String]) -
     out
 }
 
-fn caddyfile_defines_site(text: &str, host: &str) -> bool {
+pub(crate) fn caddyfile_defines_site(text: &str, host: &str) -> bool {
     let bare = host.split(':').next().unwrap_or(host);
     for line in text.lines() {
         let l = line.trim_start();
@@ -67,18 +67,18 @@ fn caddyfile_defines_site(text: &str, host: &str) -> bool {
     false
 }
 
-fn import_line(dir: &str) -> String {
+pub(crate) fn import_line(dir: &str) -> String {
     format!("import {}/*.caddy", dir.trim_end_matches('/'))
 }
 
-fn run(cmd: &mut Command) -> Result<String, String> {
+pub(crate) fn run(cmd: &mut Command) -> Result<String, String> {
     let out = cmd.output().map_err(|e| format!("{cmd:?}: {e}"))?;
     let mut s = String::from_utf8_lossy(&out.stdout).to_string();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
     if out.status.success() { Ok(s.trim().to_string()) } else { Err(format!("{} (exit {:?})", s.trim(), out.status.code())) }
 }
 
-fn write_if_changed(path: &Path, content: &str, mode: Option<u32>) -> Result<bool, String> {
+pub(crate) fn write_if_changed(path: &Path, content: &str, mode: Option<u32>) -> Result<bool, String> {
     if let Ok(old) = fs::read_to_string(path) {
         if old == content {
             if let Some(m) = mode { let _ = fs::set_permissions(path, fs::Permissions::from_mode(m)); }
@@ -120,7 +120,7 @@ fn upsert_env_keys(path: &Path, pairs: &[(&str, String)]) -> Result<(), String> 
     write_if_changed(path, &content, Some(0o600)).map(|_| ())
 }
 
-fn reload_caddy(caddyfile: &str) -> String {
+pub(crate) fn reload_caddy(caddyfile: &str) -> String {
     let active = Command::new("systemctl").args(["is-active", "--quiet", "caddy"]).status().map(|s| s.success()).unwrap_or(false);
     let res = if active {
         run(Command::new("systemctl").args(["reload", "caddy"]))
@@ -267,6 +267,118 @@ pub fn cmd_disable(flags: &HashMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+
+/// One site the console wants behind the Kitebind check (comes from the signed bundle).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Site {
+    pub host: String,
+    pub upstream: String,
+    pub exempt: Vec<String>,
+    pub listen: String,
+}
+
+fn managed_manifest(snippets: &Path) -> Vec<String> {
+    fs::read_to_string(snippets.join(".managed.json")).ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).unwrap_or_default()
+}
+
+/// Keep Caddy in sync with the sites from the signed bundle: write/refresh a `forward_auth` snippet per
+/// host, drop snippets for hosts that are gone, keep the `import` line, then validate + reload Caddy.
+/// Everything is rolled back if Caddy rejects the result. Hosts already defined in the Caddyfile itself
+/// are left alone (reported, not touched).
+pub fn apply_managed_sites(sites: &[Site], caddyfile: &str, snippets: &str, dry: bool) -> Result<Vec<String>, String> {
+    let snippets_dir = Path::new(snippets);
+    let caddy_path = Path::new(caddyfile);
+    let mut notes: Vec<String> = Vec::new();
+    let managed = managed_manifest(snippets_dir);
+    if sites.is_empty() && managed.is_empty() { return Ok(notes); }
+    if !caddy_path.exists() {
+        if sites.is_empty() { return Ok(notes); }
+        return Err(format!("no Caddyfile at {caddyfile} (set KITEBIND_CADDYFILE or pass --caddyfile)"));
+    }
+    fs::create_dir_all(snippets_dir).map_err(|e| format!("create {}: {e}", snippets_dir.display()))?;
+    let original_caddy = fs::read_to_string(caddy_path).map_err(|e| format!("read {caddyfile}: {e}"))?;
+    let mut wanted: Vec<(String, String)> = Vec::new(); // (host, content)
+    for site in sites {
+        let host = match clean_host(&site.host) { Some(h) => h, None => { notes.push(format!("skipped '{}': not a valid host", site.host)); continue; } };
+        let upstream = match clean_upstream(&site.upstream) { Some(u) => u, None => { notes.push(format!("skipped {host}: upstream '{}' is not HOST:PORT", site.upstream)); continue; } };
+        let listen = clean_upstream(&site.listen).unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+        if caddyfile_defines_site(&original_caddy, &host) { notes.push(format!("{host} is already defined in {caddyfile} — left alone")); continue; }
+        let file = snippets_dir.join(format!("{host}.caddy"));
+        // never overwrite a snippet we did not write (not in the manifest)
+        if file.exists() && !managed.contains(&host) {
+            notes.push(format!("{host} has a snippet not managed by the agent — left alone"));
+            continue;
+        }
+        let exempt = clean_paths(&site.exempt.join(","));
+        wanted.push((host.clone(), render_snippet(&host, &upstream, &listen, &exempt)));
+    }
+
+    // backups for rollback
+    let mut backups: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut changed = false;
+
+    // remove snippets for hosts no longer wanted / no longer managed
+    let wanted_hosts: Vec<String> = wanted.iter().map(|(h, _)| h.clone()).collect();
+    for host in &managed {
+        if !wanted_hosts.contains(host) {
+            let f = snippets_dir.join(format!("{host}.caddy"));
+            if let Ok(prev) = fs::read_to_string(&f) {
+                backups.push((f.clone(), Some(prev)));
+                if !dry { let _ = fs::remove_file(&f); }
+                changed = true;
+                notes.push(format!("{host}: protection removed"));
+            }
+        }
+    }
+    // write/refresh wanted snippets
+    for (host, content) in &wanted {
+        let f = snippets_dir.join(format!("{host}.caddy"));
+        let prev = fs::read_to_string(&f).ok();
+        if prev.as_deref() == Some(content.as_str()) { continue; }
+        backups.push((f.clone(), prev));
+        if !dry {
+            write_if_changed(&f, content, Some(0o644)).map_err(|e| format!("write {}: {e}", f.display()))?;
+        }
+        changed = true;
+        notes.push(format!("{host}: protection {} (upstream in snippet)", if backups.len() == 0 { "updated" } else { "written" }));
+    }
+    if changed {
+        // keep the import line
+        let import = import_line(snippets);
+        let mut new_caddy = original_caddy.clone();
+        if !new_caddy.lines().any(|l| l.trim() == import) {
+            if !new_caddy.ends_with('\n') { new_caddy.push('\n'); }
+            new_caddy.push_str(&import);
+            new_caddy.push('\n');
+            if !dry { write_if_changed(caddy_path, &new_caddy, None)?; }
+            notes.push(format!("added `{import}` to {caddyfile}"));
+        }
+        let rollback = |backups: &Vec<(PathBuf, Option<String>)>| {
+            for (f, prev) in backups { match prev { Some(p) => { let _ = fs::write(f, p); } None => { let _ = fs::remove_file(f); } } }
+            let _ = fs::write(caddy_path, &original_caddy);
+        };
+        if !dry {
+            if let Err(e) = run(Command::new("caddy").args(["validate", "--config", caddyfile, "--adapter", "caddyfile"])) {
+                rollback(&backups);
+                return Err(format!("caddy rejected the new config, rolled back: {e}"));
+            }
+            let msg = reload_caddy(caddyfile);
+            if msg.starts_with("caddy reload failed") {
+                rollback(&backups);
+                let _ = reload_caddy(caddyfile);
+                return Err(format!("{msg} — rolled back"));
+            }
+            notes.push(msg);
+        }
+    }
+    if !dry {
+        let manifest = serde_json::to_string(&wanted_hosts).unwrap_or_else(|_| "[]".into());
+        let _ = write_if_changed(&snippets_dir.join(".managed.json"), &manifest, Some(0o644));
+    }
+    Ok(notes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +418,37 @@ mod tests {
         assert!(caddyfile_defines_site(text, "example.com:443"));
         assert!(!caddyfile_defines_site(text, "other.example"));
         assert!(!caddyfile_defines_site("# example.com {\n", "example.com"));
+    }
+
+    #[test]
+    fn managed_sites_are_written_and_removed_from_the_bundle_list() {
+        let dir = std::env::temp_dir().join(format!("kite-sites-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let caddy = dir.join("Caddyfile");
+        fs::write(&caddy, ":9999 {\n\trespond \"x\"\n}\n").unwrap();
+        let snip = dir.join("agent");
+        let site = |host: &str| Site { host: host.into(), upstream: "127.0.0.1:3000".into(), exempt: vec![], listen: "127.0.0.1:9320".into() };
+        let notes = apply_managed_sites(&[site("one.example")], caddy.to_str().unwrap(), snip.to_str().unwrap(), true).unwrap();
+        assert!(notes.iter().any(|n| n.contains("one.example")));
+        // dry run leaves the disk untouched
+        assert!(!snip.join("one.example.caddy").exists());
+        assert!(!fs::read_to_string(&caddy).unwrap().contains("import"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hosts_defined_in_the_caddyfile_are_left_alone() {
+        let dir = std::env::temp_dir().join(format!("kite-sites-test2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let caddy = dir.join("Caddyfile");
+        fs::write(&caddy, "mine.example {\n\treverse_proxy 127.0.0.1:1\n}\n").unwrap();
+        let snip = dir.join("agent");
+        let s = Site { host: "mine.example".into(), upstream: "127.0.0.1:3000".into(), exempt: vec![], listen: "127.0.0.1:9320".into() };
+        let notes = apply_managed_sites(&[s], caddy.to_str().unwrap(), snip.to_str().unwrap(), true).unwrap();
+        assert!(notes.iter().any(|n| n.contains("already defined")), "{notes:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

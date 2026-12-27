@@ -8,7 +8,8 @@ Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no 
   Ed25519 signature against the **pinned** public key (and optional `key_id` pin), then atomically
   replaces the local cache. An invalid signature leaves the previous cache intact (rollback).
 - `kite verify` — offline signature verification of the cached/given bundle.
-- `kite check` — local dry-run policy + rate-limit evaluator (exit 3 when the request would be blocked).
+- `kite serve` — enforces rules, rate limits and the firewall for a reverse proxy, on `127.0.0.1:9320`.
+- `kite check` — local dry-run policy + rate-limit + firewall evaluator (exit 3 when the request would be blocked).
 - `kite status` / `kite init` / `kite version`.
 
 ## Build
@@ -17,7 +18,7 @@ Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no 
 cargo build --release          # -> target/release/kite
 ```
 
-Dependencies: `reqwest` (rustls), `serde`/`serde_json`, `ed25519-dalek`, `base64`. No OpenSSL needed.
+Dependencies: `reqwest` (rustls), `serde`/`serde_json`, `ed25519-dalek`, `base64`, `regex`. No OpenSSL needed.
 
 ## Quick start
 
@@ -39,10 +40,39 @@ Config lives at `~/.kitebind/config.json` (0600): `url`, `cache`, `pins[{key_id?
 Flags/env override it: `--url`, `--pubkey[-file]`, `--key-id`, `--cache`, `--tenant`,
 `KITEBIND_URL`, `KITEBIND_CACHE`, `KITEBIND_PUBKEY_FILE`, `KITEBIND_KEY_ID`.
 
+## Enforce on your server (`kite serve`)
+
+Your proxy asks the agent about each request and forwards only those that pass. Request bodies never reach the agent.
+
+```caddyfile
+example.com {
+  forward_auth 127.0.0.1:9320 {
+    uri /
+  }
+  reverse_proxy 127.0.0.1:3000
+}
+```
+
+```bash
+kite sync && kite serve --tenant acme
+```
+
+- Order: access rules, then rate limits, then the firewall. An `allow` rule also skips the firewall.
+- Rules refresh in the background at the bundle's `ttl_seconds`. A bundle that fails verification never replaces the one in use.
+- If the agent is down, Caddy answers 502 instead of letting requests through, so run it as a service.
+- The visitor's address is the last `X-Forwarded-For` entry, the one your proxy wrote. `CF-Connecting-IP` counts only when that entry is a
+  Cloudflare address from the signed bundle. Keep the port private: anyone who can reach it can claim any address.
+- Rate limits and bot check passes are kept in memory, per agent.
+- For rules with the action `challenge`, set `KITEBIND_CHALLENGE_SITE_KEY` and `KITEBIND_CHALLENGE_SECRET` in the environment. Visitors get a
+  one-tick check and then a 30-minute pass tied to their address. Without these, such requests are refused.
+- Counters (`req.total`, `req.blocked`, `waf.hit.<group>`) go to the control plane every minute. Logs contain addresses and paths, never queries.
+
+This repository holds no firewall patterns: they arrive in the signed bundle as `waf_rules`, and `tenants[].waf` selects the ones to use.
+
 ## Bundle verification (wire format)
 
 ```
-bundle = { key_id, version, issued_at, ttl_seconds, tenants[], signature }
+bundle = { key_id, version, issued_at, ttl_seconds, tenants[], waf_rules[], signature }
 message = canonical JSON of bundle minus `signature`   (keys sorted recursively, no whitespace)
 signature = base64url( ed25519( message ) )            (64 bytes, unpadded)
 ```
@@ -81,4 +111,5 @@ kite telemetry status
 
 - Policies: ascending `priority`; `match` keys `host` (exact or `*.domain` / `prefix*`), `path_prefix`,
   `method` (`ANY` ignores). First `block`/`challenge` wins; `allow` short-circuits; `log` continues.
+- Firewall: path, query, user agent and referrer are percent-decoded twice, lowercased and matched. `monitor` logs, `block` refuses.
 - Rate limits: `limit` per `window_seconds`; `--hits N` simulates the burst size; `N > limit` ⇒ 429.

@@ -5,6 +5,9 @@
 //!
 //! No secrets, auth/admin code or private keys live in this crate by design.
 
+mod serve;
+mod waf;
+
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -560,6 +563,8 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         println!("  private-IP path: default_private_ip_mode={default_pim}");
     }
 
+    let (path_only, query) = path.split_once('?').unwrap_or((&path, ""));
+    let waf_rules = waf::compile(&bundle);
     let mut blocked = false;
     for t in chosen {
         let slug = t.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
@@ -568,6 +573,7 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         let mut pols: Vec<&Value> = t.get("policies").and_then(|v| v.as_array()).unwrap_or(&empty).iter().collect();
         pols.sort_by_key(|p| p.get("priority").and_then(|v| v.as_i64()).unwrap_or(100));
         let mut decision = "allow";
+        let mut allowed_by_rule = false;
         for p in &pols {
             let mt = p.get("match").cloned().unwrap_or(Value::Null);
             if !rule_matches(&mt, &method, &host, &path) { continue; }
@@ -593,7 +599,20 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
             println!("  policy[{slug}]: HIT '{name}' -> {action} (status {status}, private_ip_mode={mode})");
             if action == "block" { decision = "block"; blocked = true; }
             else if action == "challenge" { decision = "challenge"; blocked = true; }
-            else if action == "allow" { decision = "allow"; break; }
+            else if action == "allow" { decision = "allow"; allowed_by_rule = true; break; }
+        }
+        // ---- firewall (patterns come from the signed bundle)
+        let request = waf::Request { path: path_only, query, user_agent: flags.get("user-agent").map(|s| s.as_str()).unwrap_or(""), referer: "" };
+        if allowed_by_rule || (scope != "public" && matches!(default_pim.as_str(), "bypass" | "rate_limit_only")) {
+            if verbose { println!("  firewall[{slug}]: skipped"); }
+        } else if let Some(hit) = waf::inspect(&waf_rules, t, &request) {
+            if waf::mode(t) == "block" && (scope == "public" || default_pim == "enforce_waf") {
+                println!("  firewall[{slug}]: HIT {} ({}) -> block", hit.rule, hit.group);
+                decision = "block";
+                blocked = true;
+            } else {
+                println!("  firewall[{slug}]: HIT {} ({}) -> logged only", hit.rule, hit.group);
+            }
         }
         // ---- rate limits (fixed window simulation; NAT-safe bucket: tenant + rule + IP/subnet scope)
         let rls = t.get("rate_limits").and_then(|v| v.as_array()).unwrap_or(&empty);
@@ -785,11 +804,14 @@ USAGE:
   kite verify [--bundle PATH] [--pubkey-file PEM|--pubkey PEM] [--key-id ID]
               Offline signature verification of the cached (or given) bundle.
   kite check  <METHOD> <URL|host/path> [--tenant SLUG] [--hits N] [--ip ADDR] [--profile PROFILE]
-              [--connect-peer ADDR] [--cf-connecting-ip ADDR] [--verbose]
+              [--connect-peer ADDR] [--cf-connecting-ip ADDR] [--user-agent TEXT] [--verbose]
               Dry-run local WAF/rate-limit evaluation against the cached bundle (exit 3 = blocked).
               PROFILE: cloudflare | local_reverse_proxy | direct (default from signed bundle ingress).
               Private/LAN client IPs follow the policy's private_ip_mode: bypass | audit |
               rate_limit_only | enforce_waf (default from bundle ingress.default_private_ip_mode).
+  kite serve  [--tenant SLUG] [--listen 127.0.0.1:9320]
+              Enforce rules, rate limits and the firewall for a reverse proxy (Caddy forward_auth).
+              Set KITEBIND_CHALLENGE_SITE_KEY and KITEBIND_CHALLENGE_SECRET to use "challenge" rules.
   kite telemetry record metric=value [...] [--tenant SLUG] [--scope auto|public|private|lan] [--ip ADDR]
   kite telemetry flush [--url URL] [--batch N]
   kite telemetry status
@@ -817,6 +839,10 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&ctx, flags.get("bundle").map(|s| s.as_str())),
         "check" => cmd_check(&ctx, &pos, &flags),
         "status" => cmd_status(&ctx),
+        "serve" => match serve::cmd_serve(&ctx, &flags) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("kite: {e}"); ExitCode::from(1) }
+        },
         "telemetry" => cmd_telemetry(&ctx, &pos, &flags),
         "init" => cmd_init(&flags),
         "version" | "--version" | "-V" => { println!("kite {VERSION}"); ExitCode::SUCCESS }

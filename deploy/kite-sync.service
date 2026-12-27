@@ -1,0 +1,12 @@
+[Unit]
+Description=Kitebind edge agent — sync signed policy bundle
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kite sync
+Environment=HOME=/root
+
+[Install]
+WantedBy=multi-user.target

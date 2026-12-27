@@ -20,6 +20,18 @@ cargo build --release          # -> target/release/kite
 
 Dependencies: `reqwest` (rustls), `serde`/`serde_json`, `ed25519-dalek`, `base64`, `regex`. No OpenSSL needed.
 
+## Install on this host
+
+```bash
+cargo build --release
+install -m 0755 target/release/kite /usr/local/bin/kite
+kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem   # once (writes ~/.kitebind/config.json)
+install -m 0644 deploy/kite-sync.service deploy/kite-sync.timer /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now kite-sync.timer                 # sync every 5 min
+```
+
+`kite serve` is not enabled by default: it only makes sense once a Caddy site uses `forward_auth 127.0.0.1:9320` (see below).
+
 ## Quick start
 
 ```bash

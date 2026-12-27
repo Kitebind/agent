@@ -10,6 +10,8 @@ Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no 
 - `kite verify` — offline signature verification of the cached/given bundle.
 - `kite serve` — enforces rules, rate limits and the firewall for a reverse proxy, on `127.0.0.1:9320`.
 - `kite check` — local dry-run policy + rate-limit + firewall evaluator (exit 3 when the request would be blocked).
+- `kite setup` / `kite disable` — one command to configure the host: systemd units (`kite-sync.timer`, `kite-serve`), a Caddy `forward_auth`
+  snippet for `--site` (validated and rolled back on error), reload. No hand-editing units or Caddyfiles.
 - `kite status` / `kite init` / `kite version`.
 
 ## Build
@@ -75,10 +77,12 @@ kite sync && kite serve --tenant acme
 - The visitor's address is the last `X-Forwarded-For` entry, the one your proxy wrote. `CF-Connecting-IP` counts only when that entry is a
   Cloudflare address from the signed bundle. Keep the port private: anyone who can reach it can claim any address.
 - Rate limits and bot check passes are kept in memory, per agent.
-- For rules with the action `challenge`, set `KITEBIND_CHALLENGE_SITE_KEY` and `KITEBIND_CHALLENGE_SECRET` in the environment. Visitors see a
-  Cloudflare-style "Checking your browser" interstitial: a spinner while the proof-of-work solves itself (no click needed), then a 30-minute
-  pass tied to their address. If it stalls (slow device, old browser) a tick box appears after 7 seconds. Without the two variables, such
-  requests are refused.
+- For rules with the action `challenge`, visitors see a Cloudflare-style "Checking your browser" interstitial: a spinner while the
+  proof-of-work solves itself (no click needed), then a 30-minute pass tied to their address. If it stalls (slow device, old browser) a
+  tick box appears after 7 seconds. **No local config is needed**: the agent takes the public site key for the host from the signed bundle
+  (tenant `challenge_sites`, managed in the console's Bots page) and redeems the token with `POST /v1/challenge/redeem`. The old
+  `KITEBIND_CHALLENGE_SITE_KEY` / `KITEBIND_CHALLENGE_SECRET` env pair still works as a manual override. `kite serve` re-syncs the bundle
+  every ~5 s (conditional ETag), so console changes (rules, firewall mode, site keys) apply within seconds.
 - Counters (`req.total`, `req.blocked`, `waf.hit.<group>`) go to the control plane every minute. Logs contain addresses and paths, never queries.
 
 This repository holds no firewall patterns: they arrive in the signed bundle as `waf_rules`, and `tenants[].waf` selects the ones to use.

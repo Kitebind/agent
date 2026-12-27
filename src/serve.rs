@@ -26,6 +26,9 @@ pub struct Policy {
     cf_ranges: Vec<String>,
     private_mode: String,
     ttl: u64,
+    version: u64,
+    /// Public bot-check site keys from the signed bundle: (site_key, allowed domains).
+    challenge_sites: Vec<(String, Vec<String>)>,
 }
 
 impl Policy {
@@ -39,7 +42,22 @@ impl Policy {
             cf_ranges: ingress["profiles"]["cloudflare"]["peer_ranges"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             private_mode: ingress["default_private_ip_mode"].as_str().unwrap_or("audit").to_string(),
             ttl: bundle["ttl_seconds"].as_u64().unwrap_or(300).clamp(30, 3600),
+            version: bundle["version"].as_u64().unwrap_or(0),
+            challenge_sites: tenant.get("challenge_sites").and_then(|v| v.as_array()).map(|a| {
+                a.iter().filter_map(|c| {
+                    let key = c.get("site_key").and_then(|k| k.as_str()).unwrap_or("").to_string();
+                    let domains: Vec<String> = c.get("domains").and_then(|d| d.as_array()).map(|d| d.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
+                    (!key.is_empty() && !domains.is_empty()).then_some((key, domains))
+                }).collect()
+            }).unwrap_or_default(),
         })
+    }
+
+    /// First bot-check site (from the signed bundle) whose domains cover `host`.
+    fn site_key_for(&self, host: &str) -> Option<String> {
+        let h = host.to_lowercase();
+        self.challenge_sites.iter().find(|(_, domains)| domains.iter().any(|d| h == *d || h.ends_with(&format!(".{d}"))))
+            .map(|(k, _)| k.clone())
     }
 
     fn load(ctx: &Ctx, slug: &str) -> Result<Policy, String> {
@@ -214,17 +232,31 @@ impl State {
     }
 
     /// Trade a solved bot check for a cookie that lasts 30 minutes and works from one address.
-    fn verify_pass(&self, req: &Req) -> Response {
+    fn verify_pass(&self, req: &Req, policy: &Policy) -> Response {
         let param = |k: &str| req.query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| waf::percent_decode(v)).unwrap_or_default();
         let Some(ip) = req.ip else { return Response::text(403, "Address unknown.") };
         if self.limiter.lock().unwrap().hit(format!("verify|{}", bucket_scope_key(&ip)), 20, 60).is_some() {
             return Response::text(429, "Too many attempts. Wait a minute.");
         }
-        let ok = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().ok()
-            .and_then(|c| c.post(format!("{}/v1/challenge/siteverify", self.ctx.url)).json(&json!({"secret": self.secret, "response": param("token")})).send().ok())
-            .and_then(|r| r.json::<Value>().ok())
-            .map(|v| v["success"] == true && v["hostname"].as_str() == Some(req.host.as_str()))
-            .unwrap_or(false);
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().ok();
+        let token = param("token");
+        // Preferred: the site key from the signed bundle + /v1/challenge/redeem (no secret needs to live on this host).
+        let mut ok = match (policy.site_key_for(&req.host), &client) {
+            (Some(key), Some(c)) => c.post(format!("{}/v1/challenge/redeem", self.ctx.url))
+                .json(&json!({"site_key": key, "token": token, "hostname": req.host}))
+                .send().ok().and_then(|r| r.json::<Value>().ok())
+                .map(|v| v["ok"] == true && v["hostname"].as_str().map(|h| h.eq_ignore_ascii_case(&req.host)).unwrap_or(false))
+                .unwrap_or(false),
+            _ => false,
+        };
+        // Fallback: explicit env site key + secret via siteverify (older setups / manual overrides).
+        if !ok && !self.secret.is_empty() && !self.site_key.is_empty() {
+            ok = client.as_ref()
+                .and_then(|c| c.post(format!("{}/v1/challenge/siteverify", self.ctx.url)).json(&json!({"secret": self.secret, "response": token})).send().ok())
+                .and_then(|r| r.json::<Value>().ok())
+                .map(|v| v["success"] == true && v["hostname"].as_str() == Some(req.host.as_str()))
+                .unwrap_or(false);
+        }
         if !ok { return Response::text(403, "The check could not be confirmed. Go back and try again."); }
         let Some(id) = random_id() else { return Response::text(500, "Try again.") };
         let mut passes = self.passes.lock().unwrap();
@@ -238,8 +270,8 @@ impl State {
     }
 
     fn respond(&self, req: &Req) -> Response {
-        if req.path == VERIFY_PATH && !self.secret.is_empty() { return self.verify_pass(req); }
         let policy = self.policy.read().unwrap().clone();
+        if req.path == VERIFY_PATH && (!self.secret.is_empty() || !policy.challenge_sites.is_empty()) { return self.verify_pass(req, &policy); }
         let verdict = self.decide(&policy, req);
         self.count("req.total");
         if verdict != Verdict::Allow { self.count("req.blocked"); }
@@ -252,7 +284,9 @@ impl State {
                 r
             }
             Verdict::Challenge(s) => {
-                if self.site_key.is_empty() || self.secret.is_empty() || req.method != "GET" { return Response::text(s, "This request needs a bot check."); }
+                // No local config needed: the site key comes from the signed bundle for this host.
+                let site_key = policy.site_key_for(&req.host).unwrap_or_else(|| self.site_key.clone());
+                if site_key.is_empty() || req.method != "GET" { return Response::text(s, "This request needs a bot check."); }
                 let host: String = req.host.chars().filter(|c| c.is_ascii_alphanumeric() || ".-:".contains(*c)).take(80).collect();
                 Response {
                     status: 403,
@@ -261,7 +295,7 @@ impl State {
                         ("X-Kitebind-Challenge".into(), "1".into()),
                     ],
                     kind: "text/html; charset=utf-8",
-                    body: challenge_page(&self.ctx.url, &self.site_key, &host),
+                    body: challenge_page(&self.ctx.url, &site_key, &host),
                 }
             }
         }
@@ -424,16 +458,21 @@ pub fn cmd_serve(ctx: &Ctx, flags: &HashMap<String, String>) -> Result<(), Strin
     let bg = state.clone();
     thread::spawn(move || {
         let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build() else { return };
-        let mut synced = Instant::now();
+        let mut applied = bg.policy.read().unwrap().version;
+        let mut reported = Instant::now();
         loop {
-            report(&bg, &client);
-            thread::sleep(Duration::from_secs(60));
-            if synced.elapsed().as_secs() < ttl { continue; }
-            synced = Instant::now();
+            thread::sleep(Duration::from_secs(5));
+            if reported.elapsed().as_secs() >= 60 { report(&bg, &client); reported = Instant::now(); }
+            // cheap conditional GET (ETag): a 304 costs nothing; a change is picked up on the next pass
             let _ = cmd_sync(&bg.ctx, false);
             // a bad or missing bundle never replaces the one in use
             match Policy::load(&bg.ctx, &bg.slug) {
-                Ok(p) => { ttl = p.ttl; *bg.policy.write().unwrap() = Arc::new(p); }
+                Ok(p) if p.version != applied => {
+                    eprintln!("kite: bundle v{} applied (was v{})", p.version, applied);
+                    applied = p.version;
+                    *bg.policy.write().unwrap() = Arc::new(p);
+                }
+                Ok(_) => {}
                 Err(e) => eprintln!("kite: keeping the current rules: {e}"),
             }
         }
@@ -527,6 +566,23 @@ mod tests {
         assert!(page.contains("/challenge/v1/api.js") && page.contains("verify?token="), "widget + verify redirect");
         let evil = challenge_page("https://k.test", "kbs_demo", "<b>x</b>");
         assert!(!evil.contains("<b>x</b>"), "host is escaped");
+    }
+    #[test]
+    fn challenge_site_key_comes_from_the_bundle() {
+        let bundle = json!({
+            "version": 7, "ttl_seconds": 300,
+            "ingress": {"default_private_ip_mode": "audit"},
+            "waf_rules": [],
+            "tenants": [{"slug": "acme", "policies": [], "rate_limits": [],
+                "challenge_sites": [{"site_key": "kbs_demo123", "domains": ["demo.example", "example.org"]}]}]
+        });
+        let p = Policy::from_bundle(&bundle, "acme").unwrap();
+        assert_eq!(p.version, 7);
+        assert_eq!(p.site_key_for("demo.example").as_deref(), Some("kbs_demo123"));
+        assert_eq!(p.site_key_for("sub.demo.example").as_deref(), Some("kbs_demo123"));
+        assert_eq!(p.site_key_for("example.org").as_deref(), Some("kbs_demo123"));
+        assert_eq!(p.site_key_for("evil.example.net"), None);
+        assert_eq!(p.site_key_for("notdemo.example"), None);
     }
     #[test]
     fn redirects_stay_on_the_site() {

@@ -6,6 +6,7 @@
 //! No secrets, auth/admin code or private keys live in this crate by design.
 
 mod serve;
+mod setup;
 mod waf;
 
 use std::env;
@@ -55,7 +56,19 @@ struct Ctx {
 }
 
 fn home_dir() -> PathBuf {
-    env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."))
+    if let Ok(h) = env::var("HOME") { if !h.is_empty() { return PathBuf::from(h); } }
+    // services often start without HOME: look up our uid's home in /etc/passwd
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        if let Some(uid) = status.lines().find(|l| l.starts_with("Uid:")).and_then(|l| l.split_whitespace().nth(1)) {
+            if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+                for line in passwd.lines() {
+                    let f: Vec<&str> = line.split(':').collect();
+                    if f.len() >= 6 && f[2] == uid && !f[5].is_empty() { return PathBuf::from(f[5]); }
+                }
+            }
+        }
+    }
+    PathBuf::from(".")
 }
 
 fn default_config_path() -> PathBuf {
@@ -760,6 +773,9 @@ fn cmd_telemetry(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<S
 }
 
 // ------------------------------------------------------------------ status / init
+/// Used by `kite setup` after configuring the host.
+pub(crate) fn cmd_sync_quiet(ctx: &Ctx) { let _ = cmd_sync(ctx, false); }
+
 fn cmd_status(ctx: &Ctx) -> ExitCode {
     let meta = load_meta(&ctx.cache);
     let exists = ctx.cache.exists();
@@ -812,6 +828,14 @@ USAGE:
   kite serve  [--tenant SLUG] [--listen 127.0.0.1:9320]
               Enforce rules, rate limits and the firewall for a reverse proxy (Caddy forward_auth).
               Set KITEBIND_CHALLENGE_SITE_KEY and KITEBIND_CHALLENGE_SECRET to use "challenge" rules.
+  kite setup  [--site HOST[,HOST2]] [--upstream HOST:PORT] [--tenant SLUG] [--listen 127.0.0.1:9320]
+              [--challenge-key kbs_... --challenge-secret kbsec_...] [--exempt /a,/b]
+              [--caddyfile /etc/caddy/Caddyfile] [--snippets /etc/kitebind/agent] [--no-systemd] [--no-reload]
+              Configure this server in one go: systemd units (kite-sync.timer + kite-serve), the challenge
+              credentials file, and a Caddy site snippet with forward_auth in front of --site (validated,
+              reloaded, rolled back if Caddy rejects it). Needs root.
+  kite disable --site HOST[,HOST2]
+              Remove the forward_auth snippet(s) again and reload Caddy.
   kite telemetry record metric=value [...] [--tenant SLUG] [--scope auto|public|private|lan] [--ip ADDR]
   kite telemetry flush [--url URL] [--batch N]
   kite telemetry status
@@ -842,6 +866,14 @@ fn main() -> ExitCode {
         "serve" => match serve::cmd_serve(&ctx, &flags) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("kite: {e}"); ExitCode::from(1) }
+        },
+        "setup" | "enable" => match setup::cmd_setup(ctx.tenant.clone(), &flags) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("kite setup: {e}"); ExitCode::from(1) }
+        },
+        "disable" | "unsetup" => match setup::cmd_disable(&flags) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("kite disable: {e}"); ExitCode::from(1) }
         },
         "telemetry" => cmd_telemetry(&ctx, &pos, &flags),
         "init" => cmd_init(&flags),

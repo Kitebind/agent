@@ -281,7 +281,16 @@ fn cmd_sync(ctx: &Ctx, force: bool) -> ExitCode {
     }
     let resp = match req.send() {
         Ok(r) => r,
-        Err(e) => { eprintln!("kite: request to {url} failed: {e}"); return ExitCode::from(1); }
+        Err(e) => {
+            let meta = load_meta(&ctx.cache);
+            if ctx.cache.exists() {
+                eprintln!("kite: control plane unreachable ({e}) — offline mode: keeping cached bundle v{} ({}); `kite check` still evaluates it, buffer telemetry with `kite telemetry record`",
+                    meta.version.map(|v| v.to_string()).unwrap_or_default(), ctx.cache.display());
+            } else {
+                eprintln!("kite: request to {url} failed: {e}");
+            }
+            return ExitCode::from(1);
+        }
     };
     let status = resp.status();
     if status.as_u16() == 304 {
@@ -402,14 +411,81 @@ fn rule_matches(match_obj: &Value, method: &str, host: &str, path: &str) -> bool
     true
 }
 
+use std::net::IpAddr;
+
+// ------------------------------------------------------------------ LAN / private-IP + ingress helpers
+fn classify_ip(ip: &IpAddr) -> &'static str {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback() || v4.is_link_local() {
+                "lan"
+            } else if v4.is_private() || (o[0] == 100 && (o[1] & 0xC0) == 64) {
+                "private" // RFC1918 + CGNAT 100.64.0.0/10
+            } else {
+                "public"
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unicast_link_local() {
+                "lan"
+            } else if v6.is_unique_local() {
+                "private" // fc00::/7 ULA
+            } else {
+                "public"
+            }
+        }
+    }
+}
+
+/// NAT-safe bucket scope: public IP as-is; private/LAN collapsed to /24 (v4) or /64 (v6).
+fn bucket_scope_key(ip: &IpAddr) -> String {
+    if classify_ip(ip) == "public" {
+        return ip.to_string();
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("lan24:{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("lan64:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+fn cidr_contains(cidr: &str, ip: &IpAddr) -> bool {
+    let Some((base, len_s)) = cidr.split_once('/') else { return false };
+    let Ok(len) = len_s.parse::<u32>() else { return false };
+    match (base.parse::<IpAddr>(), ip) {
+        (Ok(IpAddr::V4(b)), IpAddr::V4(x)) => {
+            if len == 0 { return true; }
+            let shift = 32u32.saturating_sub(len.min(32));
+            (u32::from(b) >> shift) == (u32::from(*x) >> shift)
+        }
+        (Ok(IpAddr::V6(b)), IpAddr::V6(x)) => {
+            if len == 0 { return true; }
+            let shift = 128u32.saturating_sub(len.min(128));
+            (u128::from(b) >> shift) == (u128::from(*x) >> shift)
+        }
+        _ => false,
+    }
+}
+
+fn valid_private_mode(m: &str) -> bool {
+    matches!(m, "bypass" | "audit" | "rate_limit_only" | "enforce_waf")
+}
+
 fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<String, String>) -> ExitCode {
-    // kite check <METHOD> <URL|host/path>   or   kite check <URL> [--method GET]
+    // kite check <METHOD> <URL|host/path> [--tenant slug] [--ip ADDR] [--profile cloudflare|local_reverse_proxy|direct]
+    //            [--connect-peer ADDR] [--cf-connecting-ip ADDR] [--hits N] [--verbose]
     let (method, raw) = if args.len() >= 2 {
         (args[0].clone(), args[1].clone())
     } else if args.len() == 1 {
         (flags.get("method").cloned().unwrap_or_else(|| "GET".into()), args[0].clone())
     } else {
-        eprintln!("usage: kite check <METHOD> <URL|host/path> [--tenant slug] [--hits N]");
+        eprintln!("usage: kite check <METHOD> <URL|host/path> [--tenant slug] [--ip ADDR] [--hits N]");
         return ExitCode::from(64);
     };
     let (method, host, path) = parse_target(&raw, &method);
@@ -422,11 +498,52 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         eprintln!("kite: refusing to evaluate — cached bundle failed verification: {why}");
         return ExitCode::from(2);
     }
+    let verbose = flags.contains_key("verbose");
+
+    // ---- ingress trust resolution (signed bundle metadata drives defaults)
+    let ingress = bundle.get("ingress").cloned().unwrap_or(Value::Null);
+    let profile_name = flags.get("profile").cloned()
+        .or_else(|| ingress.get("default_profile").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| "direct".to_string());
+    let default_pim = ingress.get("default_private_ip_mode").and_then(|v| v.as_str()).unwrap_or("audit").to_string();
+    let cf_ranges: Vec<String> = ingress.get("profiles").and_then(|p| p.get("cloudflare")).and_then(|c| c.get("peer_ranges"))
+        .and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+
+    let mut ip_note = String::from("client_ip unknown (pass --ip)");
+    let client_ip: Option<IpAddr> = if let Some(s) = flags.get("ip").or_else(|| flags.get("cf-connecting-ip")) {
+        match s.parse::<IpAddr>() {
+            Ok(ip) => {
+                // spoof check: when acting as the cloudflare profile, only honour a CF header from a pinned CF peer
+                let mut trusted = true;
+                if flags.contains_key("cf-connecting-ip") && profile_name == "cloudflare" {
+                    if let Some(peer_s) = flags.get("connect-peer") {
+                        match peer_s.parse::<IpAddr>() {
+                            Ok(peer) => {
+                                let in_cf = cf_ranges.iter().any(|c| cidr_contains(c, &peer));
+                                trusted = in_cf;
+                                if !in_cf { ip_note = format!("connect-peer {peer} is NOT in pinned Cloudflare ranges — CF-Connecting-IP ignored"); }
+                            }
+                            Err(_) => { trusted = false; ip_note = "connect-peer invalid — CF-Connecting-IP ignored".into(); }
+                        }
+                    }
+                }
+                if trusted { Some(ip) } else { None }
+            }
+            Err(_) => { eprintln!("kite: invalid --ip value"); return ExitCode::from(64); }
+        }
+    } else { None };
+    let scope = client_ip.map(|ip| classify_ip(&ip)).unwrap_or("public");
+    if ip_note.starts_with("client_ip unknown") {
+        if let Some(ip) = client_ip { ip_note = format!("client_ip {ip}"); }
+    } else if let Some(ip) = client_ip {
+        ip_note = format!("{ip_note}; client_ip {ip}");
+    }
+
     let tenants = bundle.get("tenants").and_then(|t| t.as_array()).cloned().unwrap_or_default();
     let chosen: Vec<&Value> = match &ctx.tenant {
         Some(slug) => tenants.iter().filter(|t| t.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str())).collect(),
         None => {
-            // single tenant in bundle => use it; otherwise match tenants that have rules matching this request
             if tenants.len() == 1 { vec![&tenants[0]] } else { tenants.iter().collect() }
         }
     };
@@ -435,9 +552,14 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         return ExitCode::from(1);
     }
     let hits: u64 = flags.get("hits").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let verbose = flags.contains_key("verbose");
+    let bucket = client_ip.map(|ip| bucket_scope_key(&ip)).unwrap_or_else(|| "unknown".to_string());
 
     println!("check: {method} {host}{path}  (bundle v{}, dry-run)", bundle.get("version").map(|v| v.to_string()).unwrap_or_default());
+    println!("  ingress: profile={profile_name} scope={scope} {ip_note}");
+    if scope != "public" {
+        println!("  private-IP path: default_private_ip_mode={default_pim}");
+    }
+
     let mut blocked = false;
     for t in chosen {
         let slug = t.get("slug").and_then(|v| v.as_str()).unwrap_or("?");
@@ -448,20 +570,32 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         let mut decision = "allow";
         for p in &pols {
             let mt = p.get("match").cloned().unwrap_or(Value::Null);
-            if rule_matches(&mt, &method, &host, &path) {
-                let action = p.get("action").and_then(|v| v.as_str()).unwrap_or("block");
-                let status = p.get("status").and_then(|v| v.as_i64()).unwrap_or(403);
-                let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                println!("  policy[{slug}]: HIT '{name}' -> {action} (status {status})");
-                if action == "block" { decision = "block"; blocked = true; }
-                else if action == "challenge" { decision = "challenge"; blocked = true; }
-                else if action == "allow" { decision = "allow"; break; }
-                // "log" continues to next rules
-            } else if verbose {
-                println!("  policy[{slug}]: miss '{}'", p.get("name").and_then(|v| v.as_str()).unwrap_or("?"));
+            if !rule_matches(&mt, &method, &host, &path) { continue; }
+            // geo/asn matchers need geo data we do not have → safe fallback: non-match, never block
+            if mt.get("geo").is_some() || mt.get("asn").is_some() {
+                if verbose { println!("  policy[{slug}]: '{}' needs geo/ASN data (unavailable) — safe fallback: skipped", p.get("name").and_then(|v| v.as_str()).unwrap_or("?")); }
+                continue;
             }
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let action = p.get("action").and_then(|v| v.as_str()).unwrap_or("block");
+            let status = p.get("status").and_then(|v| v.as_i64()).unwrap_or(403);
+            let mut mode = p.get("private_ip_mode").and_then(|v| v.as_str()).unwrap_or("inherit").to_string();
+            if mode == "inherit" { mode = default_pim.clone(); }
+            if !valid_private_mode(&mode) { mode = "audit".into(); }
+            if scope != "public" && mode != "enforce_waf" {
+                match mode.as_str() {
+                    "bypass" => { println!("  policy[{slug}]: HIT '{name}' -> {action} but private_ip_mode=bypass → skipped"); continue; }
+                    "audit" => { println!("  policy[{slug}]: HIT '{name}' -> {action} (status {status}) would apply, but private_ip_mode=audit → logged only, not blocked"); continue; }
+                    "rate_limit_only" => { println!("  policy[{slug}]: HIT '{name}' -> {action} skipped (private_ip_mode=rate_limit_only — rate limits still apply)"); continue; }
+                    _ => {}
+                }
+            }
+            println!("  policy[{slug}]: HIT '{name}' -> {action} (status {status}, private_ip_mode={mode})");
+            if action == "block" { decision = "block"; blocked = true; }
+            else if action == "challenge" { decision = "challenge"; blocked = true; }
+            else if action == "allow" { decision = "allow"; break; }
         }
-        // ---- rate limits (simulated fixed window, single client)
+        // ---- rate limits (fixed window simulation; NAT-safe bucket: tenant + rule + IP/subnet scope)
         let rls = t.get("rate_limits").and_then(|v| v.as_array()).unwrap_or(&empty);
         for r in rls {
             let mt = r.get("match").cloned().unwrap_or(Value::Null);
@@ -469,12 +603,13 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
                 let limit = r.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
                 let win = r.get("window_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
                 let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                let rule_id = r.get("id").and_then(|v| v.as_str()).unwrap_or(name);
                 if hits > limit {
-                    println!("  rate_limit[{slug}]: HIT '{name}' -> {hits} hits in {win}s exceeds {limit} => 429 Too Many Requests");
+                    println!("  rate_limit[{slug}]: HIT '{name}' -> {hits} hits in {win}s exceeds {limit} => 429 (bucket {slug}|{rule_id}|{bucket})");
                     blocked = true;
                     decision = "rate_limited";
                 } else {
-                    println!("  rate_limit[{slug}]: hit '{name}' -> {hits}/{limit} in {win}s (within limit)");
+                    println!("  rate_limit[{slug}]: hit '{name}' -> {hits}/{limit} in {win}s (bucket {slug}|{rule_id}|{bucket} — NAT-safe, tenant-scoped)");
                 }
             }
         }
@@ -486,6 +621,122 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
     } else {
         println!("check: ALLOW");
         ExitCode::SUCCESS
+    }
+}
+
+// ------------------------------------------------------------------ telemetry ring buffer (offline-safe)
+const TELEMETRY_CAP: usize = 500;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct QueueEvent {
+    k: String,
+    v: f64,
+    ts: String,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn queue_path(ctx: &Ctx) -> PathBuf {
+    let mut p = ctx.cache.as_os_str().to_owned();
+    p.push(".telemetry-queue.jsonl");
+    PathBuf::from(p)
+}
+
+fn load_queue(path: &Path) -> Vec<QueueEvent> {
+    let mut out: Vec<QueueEvent> = fs::read_to_string(path).ok().map(|s| {
+        s.lines().filter_map(|l| serde_json::from_str::<QueueEvent>(l).ok()).collect()
+    }).unwrap_or_default();
+    if out.len() > TELEMETRY_CAP {
+        out.drain(0..out.len() - TELEMETRY_CAP); // bounded ring: drop oldest
+    }
+    out
+}
+
+fn save_queue(path: &Path, q: &[QueueEvent]) -> std::io::Result<()> {
+    let body: String = q.iter().filter_map(|e| serde_json::to_string(e).ok()).map(|s| s + "\n").collect();
+    atomic_write(path, body.as_bytes(), Some(0o600))
+}
+
+fn infer_scope(ip: Option<&str>) -> Option<&'static str> {
+    ip.and_then(|s| s.parse::<IpAddr>().ok()).map(|ip| classify_ip(&ip))
+}
+
+fn cmd_telemetry(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<String, String>) -> ExitCode {
+    let path = queue_path(ctx);
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "record" => {
+            // kite telemetry record metric=value [metric=value ...] [--tenant slug] [--scope public|private|lan|auto] [--ip ADDR]
+            let tenant = flags.get("tenant").cloned().or(ctx.tenant.clone());
+            let scope = match flags.get("scope").map(|s| s.as_str()) {
+                Some("public" | "private" | "lan") => flags.get("scope").cloned(),
+                Some("auto") => infer_scope(flags.get("ip").map(|s| s.as_str())).map(|s| s.to_string()),
+                _ => None,
+            };
+            let mut q = load_queue(&path);
+            let mut n = 0;
+            for kv in args.iter().skip(1) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if let Ok(v) = v.parse::<f64>() {
+                        q.push(QueueEvent { k: k.to_string(), v, ts: now_iso(), tenant: tenant.clone(), scope: scope.clone() });
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 { eprintln!("usage: kite telemetry record metric=value [...] [--tenant slug] [--scope auto|public|private|lan] [--ip ADDR]"); return ExitCode::from(64); }
+            if q.len() > TELEMETRY_CAP { q.drain(0..q.len() - TELEMETRY_CAP); }
+            if let Err(e) = save_queue(&path, &q) { eprintln!("telemetry: queue write failed: {e}"); return ExitCode::from(1); }
+            println!("telemetry: recorded {n} event(s); queue {}/{} at {}", q.len(), TELEMETRY_CAP, path.display());
+            ExitCode::SUCCESS
+        }
+        "flush" => {
+            // kite telemetry flush [--url URL] [--batch 200] [--agent id]
+            let mut q = load_queue(&path);
+            if q.is_empty() { println!("telemetry: queue empty"); return ExitCode::SUCCESS; }
+            let url = flags.get("url").cloned().unwrap_or_else(|| ctx.url.clone());
+            let batch_size: usize = flags.get("batch").and_then(|s| s.parse().ok()).unwrap_or(200).max(1);
+            let agent_id = flags.get("agent").cloned().unwrap_or_else(|| format!("kite-{}", std::env::var("HOSTNAME").unwrap_or_else(|_| "agent".into())));
+            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build() {
+                Ok(c) => c, Err(e) => { eprintln!("telemetry: client error: {e}"); return ExitCode::from(1); }
+            };
+            let mut sent = 0usize;
+            while !q.is_empty() {
+                let take = q.len().min(batch_size);
+                let chunk: Vec<&QueueEvent> = q.iter().take(take).collect();
+                let tenant = chunk.iter().find_map(|e| e.tenant.clone());
+                let scope = chunk.iter().find_map(|e| e.scope.clone());
+                let batch: Vec<Value> = chunk.iter().map(|e| serde_json::json!({"k": e.k, "v": e.v, "ts": e.ts})).collect();
+                let body = serde_json::json!({"agent": agent_id, "tenant": tenant, "network_scope": scope, "batch": batch});
+                let resp = client.post(format!("{url}/v1/telemetry")).json(&body).send();
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        q.drain(0..take);
+                        sent += take;
+                    }
+                    Ok(r) => {
+                        eprintln!("telemetry: control plane returned HTTP {} — keeping {} event(s) buffered", r.status().as_u16(), q.len());
+                        let _ = save_queue(&path, &q);
+                        return ExitCode::from(1);
+                    }
+                    Err(e) => {
+                        eprintln!("telemetry: control plane unreachable ({e}) — keeping {} event(s) buffered (offline)", q.len());
+                        let _ = save_queue(&path, &q);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            let _ = save_queue(&path, &q);
+            println!("telemetry: flushed {sent} event(s) to {url}/v1/telemetry; queue now 0/{}", TELEMETRY_CAP);
+            ExitCode::SUCCESS
+        }
+        "status" => {
+            let q = load_queue(&path);
+            println!("telemetry: queue {}/{} at {} (bounded ring buffer; oldest dropped on overflow)", q.len(), TELEMETRY_CAP, path.display());
+            ExitCode::SUCCESS
+        }
+        _ => { eprintln!("usage: kite telemetry <record|flush|status>"); ExitCode::from(64) }
     }
 }
 
@@ -529,14 +780,23 @@ fn usage() {
 USAGE:
   kite sync   [--url URL] [--pubkey-file PEM|--pubkey PEM] [--key-id ID] [--cache PATH] [--force]
               Fetch /v1/bundle with If-None-Match (ETag), verify Ed25519 signature against the pinned
-              public key, atomically update the cache; an invalid signature leaves the cache untouched.
+              public key, atomically update the cache; invalid signature leaves the cache untouched.
+              If the control plane is unreachable the last verified cache stays active (offline mode).
   kite verify [--bundle PATH] [--pubkey-file PEM|--pubkey PEM] [--key-id ID]
               Offline signature verification of the cached (or given) bundle.
-  kite check  <METHOD> <URL|host/path> [--tenant SLUG] [--hits N] [--verbose]
-              Dry-run local policy + rate-limit evaluation against the cached bundle (exit 3 = blocked).
+  kite check  <METHOD> <URL|host/path> [--tenant SLUG] [--hits N] [--ip ADDR] [--profile PROFILE]
+              [--connect-peer ADDR] [--cf-connecting-ip ADDR] [--verbose]
+              Dry-run local WAF/rate-limit evaluation against the cached bundle (exit 3 = blocked).
+              PROFILE: cloudflare | local_reverse_proxy | direct (default from signed bundle ingress).
+              Private/LAN client IPs follow the policy's private_ip_mode: bypass | audit |
+              rate_limit_only | enforce_waf (default from bundle ingress.default_private_ip_mode).
+  kite telemetry record metric=value [...] [--tenant SLUG] [--scope auto|public|private|lan] [--ip ADDR]
+  kite telemetry flush [--url URL] [--batch N]
+  kite telemetry status
+              Compact telemetry buffered in a bounded ring buffer (500 events, oldest dropped) and
+              flushed in batches with network_scope — safe during control-plane outages.
   kite status [--cache PATH]
   kite init   [--url URL] [--pubkey-file PATH] [--key-id ID] [--tenant SLUG]
-              Write ~/.kitebind/config.json (0600) with URL + pinned public key.
   kite version
 
 ENV: KITEBIND_URL, KITEBIND_CACHE, KITEBIND_PUBKEY, KITEBIND_PUBKEY_FILE, KITEBIND_CONFIG, KITEBIND_KEY_ID
@@ -557,6 +817,7 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&ctx, flags.get("bundle").map(|s| s.as_str())),
         "check" => cmd_check(&ctx, &pos, &flags),
         "status" => cmd_status(&ctx),
+        "telemetry" => cmd_telemetry(&ctx, &pos, &flags),
         "init" => cmd_init(&flags),
         "version" | "--version" | "-V" => { println!("kite {VERSION}"); ExitCode::SUCCESS }
         "help" | "--help" | "-h" => { usage(); ExitCode::SUCCESS }

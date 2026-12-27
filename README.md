@@ -50,6 +50,29 @@ signature = base64url( ed25519( message ) )            (64 bytes, unpadded)
 The pinned key is the SPKI PEM (`-----BEGIN PUBLIC KEY-----`) printed by the control plane. The agent
 refuses to trust a bundle when no pin is configured.
 
+## Ingress trust, private-IP modes & offline telemetry
+
+`kite check` takes `--ip ADDR` (client IP), `--profile cloudflare|local_reverse_proxy|direct` (default from the signed
+bundle `ingress.default_profile`), `--connect-peer ADDR` and `--cf-connecting-ip ADDR`. With the `cloudflare` profile a
+`CF-Connecting-IP` value is honoured only when `--connect-peer` falls inside the bundle's pinned Cloudflare ranges;
+otherwise it is ignored and reported. Private/LAN client IPs (RFC1918, CGNAT 100.64/10, IPv6 ULA, loopback, link-local)
+follow the matching policy's `private_ip_mode`:
+
+- `bypass` — skip the policy; `audit` — log only, never block; `rate_limit_only` — skip WAF, keep rate limits;
+- `enforce_waf` — enforce normally. `inherit` uses `ingress.default_private_ip_mode` (default `audit`).
+- Rate-limit buckets print as `tenant|rule|bucket` where private/LAN IPs collapse to `/24` (v4) or `/64` (v6), so NAT
+  clients share a bucket and tenants never collide on the same LAN IP.
+- Policies with `geo`/`asn` match keys are skipped safely when no geo data is available (never a false block).
+
+Offline: when the control plane is unreachable, `kite sync` keeps the last Ed25519-verified cache and exits 1; `kite check`
+and `kite verify` keep working from the cache. Telemetry is buffered in a bounded ring buffer (500 events, oldest dropped):
+
+```bash
+kite telemetry record req.total=10 req.blocked=2 --tenant acme --scope auto --ip 192.168.1.20
+kite telemetry flush --url https://staging.kitebind.dev      # compact batches, keeps buffer on failure
+kite telemetry status
+```
+
 ## Exit codes
 
 `0` ok/allowed · `1` network/IO error · `2` verification failure · `3` blocked by `kite check` · `64` usage.

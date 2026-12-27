@@ -1,0 +1,23 @@
+[package]
+name = "kite"
+version = "0.1.0"
+edition = "2021"
+description = "Kitebind edge agent: signed bundle sync, Ed25519 verification, local policy/rate-limit evaluation"
+license = "MIT"
+repository = "https://github.com/Kitebind/agent"
+
+[[bin]]
+name = "kite"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ed25519-dalek = "2"
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

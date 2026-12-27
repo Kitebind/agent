@@ -290,9 +290,22 @@ impl State {
         if verdict != Verdict::Allow { self.count("req.blocked"); }
         match verdict {
             Verdict::Allow => Response::text(200, ""),
-            Verdict::Block(s) => Response::text(s, "This request was blocked."),
+            Verdict::Block(s) => blocked_response(req, s),
             Verdict::Limited(wait) => {
-                let mut r = Response::text(429, "Too many requests. Try again shortly.");
+                let mut r = if wants_html(req) {
+                    let host = safe_host(&req.host);
+                    Response {
+                        status: 429,
+                        headers: vec![
+                            ("Cache-Control".into(), "no-store".into()),
+                            ("X-Content-Type-Options".into(), "nosniff".into()),
+                        ],
+                        kind: "text/html; charset=utf-8",
+                        body: info_page("Too many requests", &host, "You are sending requests faster than this site allows.", &format!("Try again in about {wait} second{}.", if wait == 1 { "" } else { "s" })),
+                    }
+                } else {
+                    Response::text(429, "Too many requests. Try again shortly.")
+                };
                 r.headers.push(("Retry-After".into(), wait.to_string()));
                 r
             }
@@ -305,6 +318,7 @@ impl State {
                     status: 403,
                     headers: vec![
                         ("Cache-Control".into(), "no-store".into()),
+                        ("X-Content-Type-Options".into(), "nosniff".into()),
                         ("X-Kitebind-Challenge".into(), "1".into()),
                     ],
                     kind: "text/html; charset=utf-8",
@@ -520,6 +534,68 @@ pub fn cmd_serve(ctx: &Ctx, flags: &HashMap<String, String>) -> Result<(), Strin
     Ok(())
 }
 
+
+fn wants_html(req: &Req) -> bool {
+    req.method == "GET" && req.header("accept").to_ascii_lowercase().contains("text/html")
+}
+
+fn safe_host(h: &str) -> String {
+    h.chars().filter(|c| c.is_ascii_alphanumeric() || ".-:".contains(*c)).take(80).collect()
+}
+
+fn esc_html(v: &str) -> String {
+    v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Blocked: a readable page for browsers, plain text for scripts/APIs.
+fn blocked_response(req: &Req, status: u16) -> Response {
+    if wants_html(req) {
+        let host = safe_host(&req.host);
+        let title = if status == 404 { "Not found" } else if status == 403 { "You don't have access to this page" } else { "This request was blocked" };
+        return Response {
+            status,
+            headers: vec![
+                ("Cache-Control".into(), "no-store".into()),
+                ("X-Content-Type-Options".into(), "nosniff".into()),
+                ("Referrer-Policy".into(), "no-referrer".into()),
+            ],
+            kind: "text/html; charset=utf-8",
+            body: info_page(title, &host, "The site's security rules stopped this request before it reached the app.", &format!("Status {status} · If you think this is a mistake, contact the site owner.")),
+        };
+    }
+    let mut r = Response::text(status, "This request was blocked.");
+    r.headers.push(("Cache-Control".into(), "no-store".into()));
+    r
+}
+
+/// Small self-contained status page (no scripts, no external assets) for blocks and rate limits.
+fn info_page(title: &str, host: &str, message: &str, note: &str) -> String {
+    format!(r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>{title} · {host}</title>
+<style>
+:root{{color-scheme:light dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f5f1;color:#12161a;font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}}
+main{{width:100%;max-width:460px;padding:34px 26px;text-align:left}}
+.mark{{display:inline-flex;align-items:center;gap:9px;font-weight:700;letter-spacing:-.02em;font-size:14px;color:#0d5c3a;margin-bottom:26px}}
+.mark i{{display:inline-block;width:11px;height:15px;background:currentColor;clip-path:polygon(50% 0,100% 38%,50% 100%,0 38%)}}
+h1{{font-size:22px;line-height:1.2;letter-spacing:-.02em;margin:0 0 10px}}
+.host{{font-weight:600;margin:0 0 6px;overflow-wrap:anywhere}}
+p{{margin:0 0 8px;color:#5b6470}}
+.hair{{height:1px;background:#d9d4c8;margin:22px 0 16px}}
+footer{{color:#8a8f96;font-size:12.5px}}
+@media (prefers-color-scheme:dark){{body{{background:#0f1213;color:#e9edf0}}.mark{{color:#4cc38a}}p{{color:#99a4ac}}.hair{{background:#242c30}}footer{{color:#6b757c}}}}
+</style></head>
+<body><main>
+<div class="mark"><i></i>Kitebind</div>
+<h1>{title}</h1>
+<div class="host">{host}</div>
+<p>{message}</p>
+<div class="hair"></div>
+<p style="font-size:13px">{note}</p>
+<footer>Protected by Kitebind</footer>
+</main></body></html>"##, title = esc_html(title), host = esc_html(host), message = esc_html(message), note = esc_html(note))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +661,22 @@ mod tests {
         s.passes.lock().unwrap().insert("abc".into(), (Instant::now(), "203.0.113.5".parse().unwrap()));
         assert_eq!(decide(&s, &req("/signup", "203.0.113.5", &[("cookie", "x=1; kb_pass=abc")])), Verdict::Allow);
         assert_eq!(decide(&s, &req("/signup", "203.0.113.6", &[("cookie", "kb_pass=abc")])), Verdict::Challenge(403));
+    }
+    #[test]
+    fn blocks_are_pages_for_browsers_and_text_for_scripts() {
+        let browser = req("/admin/x", "203.0.113.5", &[("accept", "text/html,application/xhtml+xml")]);
+        let r = blocked_response(&browser, 403);
+        assert_eq!(r.status, 403);
+        assert!(r.kind.starts_with("text/html"));
+        assert!(r.body.contains("security rules stopped this request") && r.body.contains("Protected by Kitebind"));
+        assert!(r.headers.iter().any(|(k, v)| k == "X-Content-Type-Options" && v == "nosniff"));
+        let api = req("/admin/x", "203.0.113.5", &[("accept", "application/json")]);
+        let r2 = blocked_response(&api, 403);
+        assert_eq!(r2.kind, "text/plain; charset=utf-8");
+        assert!(r2.body.contains("blocked"));
+        let e = req("/x", "203.0.113.5", &[("accept", "text/html"), ("x-forwarded-host", "<script>alert(1)</script>")]);
+        let r3 = blocked_response(&e, 403);
+        assert!(!r3.body.contains("<script>") && r3.body.contains("scriptalert"), "host is sanitised");
     }
     #[test]
     fn challenge_page_is_a_self_solving_interstitial() {

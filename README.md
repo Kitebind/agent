@@ -72,6 +72,8 @@ kite sync && kite serve --tenant acme
 ```
 
 - Order: access rules, then rate limits, then the firewall. An `allow` rule also skips the firewall.
+- Browsers that are blocked (or rate limited) get a small branded HTML page; APIs and non-GET requests get plain text. The bot check page
+  shows a spinner and solves itself.
 - Rules refresh in the background at the bundle's `ttl_seconds`. A bundle that fails verification never replaces the one in use.
 - If the agent is down, Caddy answers 502 instead of letting requests through, so run it as a service.
 - The visitor's address is the last `X-Forwarded-For` entry, the one your proxy wrote. `CF-Connecting-IP` counts only when that entry is a

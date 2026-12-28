@@ -26,7 +26,6 @@ pub struct Policy {
     rules: HashMap<String, waf::Rule>,
     cf_ranges: Vec<String>,
     private_mode: String,
-    ttl: u64,
     version: u64,
     /// Public bot-check site keys from the signed bundle: (site_key, allowed domains).
     challenge_sites: Vec<(String, Vec<String>)>,
@@ -44,7 +43,6 @@ impl Policy {
             rules: waf::compile(bundle),
             cf_ranges: ingress["profiles"]["cloudflare"]["peer_ranges"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             private_mode: ingress["default_private_ip_mode"].as_str().unwrap_or("audit").to_string(),
-            ttl: bundle["ttl_seconds"].as_u64().unwrap_or(300).clamp(30, 3600),
             version: bundle["version"].as_u64().unwrap_or(0),
             challenge_sites: tenant.get("challenge_sites").and_then(|v| v.as_array()).map(|a| {
                 a.iter().filter_map(|c| {
@@ -106,7 +104,7 @@ impl Req {
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         Req {
             method,
-            host: host.split(':').next().unwrap_or("").to_lowercase(),
+            host: host.split(':').next().unwrap_or("").trim_end_matches('.').to_lowercase(),
             path: path.to_string(),
             query: query.to_string(),
             ip: client_ip(get("x-forwarded-for"), get("cf-connecting-ip"), cf_ranges),
@@ -190,7 +188,7 @@ impl State {
         let mut allowed = false;
         for rule in policies {
             let m = &rule["match"];
-            if m.get("geo").is_some() || m.get("asn").is_some() || !rule_matches(m, &req.method, &req.host, &req.path) { continue; }
+            if m.get("geo").is_some() || m.get("asn").is_some() || !rule_matches(m, &req.method, &req.host, &req.path, rule["action"] == "allow") { continue; }
             let name = rule["name"].as_str().unwrap_or("?");
             let action = rule["action"].as_str().unwrap_or("block");
             if private {
@@ -219,7 +217,7 @@ impl State {
 
         // 2. rate limits
         for rule in list("rate_limits") {
-            if !rule_matches(&rule["match"], &req.method, &req.host, &req.path) { continue; }
+            if !rule_matches(&rule["match"], &req.method, &req.host, &req.path, false) { continue; }
             let (Some(limit), Some(window)) = (rule["limit"].as_u64(), rule["window_seconds"].as_u64()) else { continue };
             let scope = req.ip.map(|ip| bucket_scope_key(&ip)).unwrap_or_else(|| "unknown".into());
             let key = format!("{}|{scope}", rule["id"].as_str().unwrap_or("?"));
@@ -454,7 +452,8 @@ fn report(state: &State, client: &reqwest::blocking::Client) {
     let mut batch: Vec<Value> = counts.iter().map(|(k, v)| json!({"k": k, "v": v, "ts": ts})).collect();
     batch.push(json!({"k": "agent.up", "v": 1, "ts": ts}));
     let agent = format!("kite-{}", env::var("HOSTNAME").unwrap_or_else(|_| "agent".into()));
-    let sent = client.post(format!("{}/v1/telemetry", state.ctx.url)).json(&json!({"agent": agent, "tenant": state.slug, "network_scope": "public", "batch": batch})).send();
+    let post = client.post(format!("{}/v1/telemetry", state.ctx.url)).json(&json!({"agent": agent, "tenant": state.slug, "network_scope": "public", "batch": batch}));
+    let sent = state.ctx.authorize(&state.ctx.url, post).ok().and_then(|p| p.send().ok());
     if !sent.map(|r| r.status().is_success()).unwrap_or(false) {
         let mut now = state.counts.lock().unwrap();
         for (k, v) in counts { *now.entry(k).or_insert(0.0) += v; }
@@ -465,7 +464,6 @@ pub fn cmd_serve(ctx: &Ctx, flags: &HashMap<String, String>) -> Result<(), Strin
     let slug = ctx.tenant.clone().ok_or("choose a workspace with --tenant SLUG (or `kite init --tenant SLUG`)")?;
     let listen = flags.get("listen").cloned().unwrap_or_else(|| DEFAULT_LISTEN.to_string());
     let policy = Policy::load(ctx, &slug)?;
-    let mut ttl = policy.ttl;
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     if !listener.local_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) {
         eprintln!("kite: warning: {listen} is reachable from other machines, which could then forge visitor addresses. Allow only your proxy.");
@@ -614,7 +612,7 @@ mod tests {
                 "waf": {"mode": mode, "rules": ["r1"]}}]
         });
         State {
-            ctx: Ctx { url: "http://127.0.0.1:9".into(), cache: "/nonexistent".into(), pins: vec![], tenant: Some("acme".into()) },
+            ctx: Ctx { url: "http://127.0.0.1:9".into(), cache: "/nonexistent".into(), pins: vec![], tenant: Some("acme".into()), agent_key: None },
             slug: "acme".into(), policy: RwLock::new(Arc::new(Policy::from_bundle(&bundle, "acme").unwrap())),
             limiter: Mutex::default(), passes: Mutex::default(), counts: Mutex::default(), site_key: "k".into(), secret: "s".into(),
         }
@@ -630,7 +628,9 @@ mod tests {
     fn rules_then_firewall() {
         let s = state("block", "audit");
         assert_eq!(decide(&s, &req("/", "203.0.113.5", &[])), Verdict::Allow);
-        assert_eq!(decide(&s, &req("/admin/x", "203.0.113.5", &[])), Verdict::Block(403));
+        for p in ["/admin/x", "/%61dmin/x", "//admin", "/partner/../admin", "/partner/%2e%2e/admin", "/Admin"] {
+            assert_eq!(decide(&s, &req(p, "203.0.113.5", &[])), Verdict::Block(403), "{p}");
+        }
         assert_eq!(decide(&s, &req("/?q=badword", "203.0.113.5", &[])), Verdict::Block(403));
         assert_eq!(decide(&s, &req("/partner?q=badword", "203.0.113.5", &[])), Verdict::Allow);
         assert_eq!(decide(&state("monitor", "audit"), &req("/?q=badword", "203.0.113.5", &[])), Verdict::Allow);

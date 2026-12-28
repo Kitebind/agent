@@ -39,7 +39,7 @@ fn clean_upstream(u: &str) -> Option<String> {
 }
 
 pub(crate) fn clean_paths(csv: &str) -> Vec<String> {
-    csv.split(',').map(|s| s.trim()).filter(|s| s.starts_with('/') && s.len() > 1 && s.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '{' && c != '}' && c != '#')).map(|s| s.to_string()).collect()
+    csv.split(',').map(|s| s.trim()).filter(|s| s.starts_with('/') && s.len() > 1 && s.chars().all(|c| c.is_ascii_graphic() && !"\"`\\{}#;".contains(c))).map(|s| s.to_string()).collect()
 }
 
 pub(crate) fn render_snippet(host: &str, upstream: &str, listen: &str, exempt: &[String]) -> String {
@@ -88,16 +88,21 @@ pub(crate) fn write_if_changed(path: &Path, content: &str, mode: Option<u32>) ->
         }
     }
     if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?; }
-    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
-    if let Some(m) = mode { fs::set_permissions(path, fs::Permissions::from_mode(m)).map_err(|e| format!("chmod {}: {e}", path.display()))?; }
+    match mode {
+        Some(m) => crate::atomic_write(path, content.as_bytes(), Some(m)),
+        None => fs::write(path, content), // someone else's file (the Caddyfile): keep its owner and mode
+    }.map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(true)
 }
 
 fn have_systemd() -> bool { Path::new("/run/systemd/system").exists() }
 
+/// The services need root to write the proxy config, but nothing beyond that.
+const HARDENING: &str = "NoNewPrivileges=true\nPrivateTmp=true\nProtectSystem=true\nProtectKernelTunables=true\nProtectKernelModules=true\nProtectControlGroups=true\nRestrictSUIDSGID=true\nLockPersonality=true\n";
+
 fn sync_unit() -> String {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "/root".into());
-    format!("[Unit]\nDescription=Kitebind edge agent — sync signed policy bundle\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=oneshot\nEnvironment=HOME={home}\nExecStart=/usr/local/bin/kite sync\n\n[Install]\nWantedBy=multi-user.target\n")
+    format!("[Unit]\nDescription=Kitebind edge agent — sync signed policy bundle\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=oneshot\nEnvironment=HOME={home}\nExecStart=/usr/local/bin/kite sync\n{HARDENING}\n[Install]\nWantedBy=multi-user.target\n")
 }
 
 fn sync_timer() -> String {
@@ -107,7 +112,7 @@ fn sync_timer() -> String {
 fn serve_unit(tenant: &str, listen: &str, env_file: &str) -> String {
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "/root".into());
     format!(
-        "[Unit]\nDescription=Kitebind edge agent — forward-auth WAF/bot check (kite serve)\nWants=network-online.target kite-sync.service\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=HOME={home}\nEnvironmentFile=-{env_file}\nExecStart=/usr/local/bin/kite serve --tenant {tenant} --listen {listen}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Kitebind edge agent — forward-auth WAF/bot check (kite serve)\nWants=network-online.target kite-sync.service\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironment=HOME={home}\nEnvironmentFile=-{env_file}\nExecStart=/usr/local/bin/kite serve --tenant {tenant} --listen {listen}\nRestart=always\nRestartSec=2\n{HARDENING}\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -201,7 +206,7 @@ pub fn cmd_setup(tenant_default: Option<String>, flags: &HashMap<String, String>
             write_if_changed(&file, &render_snippet(host, &upstream, &listen, &exempt), Some(0o644))?;
             written.push((file, prev));
         }
-        let mut rollback = |written: &Vec<(PathBuf, Option<String>)>, restore_caddy: bool| {
+        let rollback = |written: &Vec<(PathBuf, Option<String>)>, restore_caddy: bool| {
             for (f, prev) in written {
                 match prev { Some(p) => { let _ = fs::write(f, p); } None => { let _ = fs::remove_file(f); } }
             }
@@ -435,7 +440,7 @@ mod tests {
         let s = render_snippet("staging.kitebind.dev", "127.0.0.1:9310", "127.0.0.1:9320", &ex);
         assert!(s.contains("@kb_needs_auth not path /challenge/v1/api.js /v1/bundle"));
         assert!(s.contains("forward_auth @kb_needs_auth 127.0.0.1:9320"));
-        assert!(clean_paths("evil;rm,relative").is_empty());
+        assert!(clean_paths("evil;rm,relative,/a`b,/a\\b").is_empty());
     }
 
     #[test]

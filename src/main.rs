@@ -45,14 +45,56 @@ struct ConfigFile {
     pins: Vec<Pin>,
     #[serde(default)]
     tenant: Option<String>,
+    /// Workspace key from the console (`kba_...`). Kept in the 0600 config file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_key: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Ctx {
     url: String,
     cache: PathBuf,
     pins: Vec<Pin>,
     tenant: Option<String>,
+    agent_key: Option<String>,
+}
+
+impl Ctx {
+    /// Sign a control plane request with the agent key. The key never travels over plain HTTP, except to this machine.
+    fn authorize(&self, url: &str, req: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking::RequestBuilder, String> {
+        let Some(key) = &self.agent_key else {
+            return Err("no agent key: create one in the console under Agents, then run `kite init --agent-key-file FILE`".into());
+        };
+        if !safe_for_secrets(url) { return Err(format!("refusing to send the agent key to {url}: use https")); }
+        Ok(req.bearer_auth(key))
+    }
+}
+
+fn safe_for_secrets(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    match u.scheme() {
+        "https" => true,
+        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
+}
+
+/// Turn `--agent-key-file` (a path, or /dev/stdin) into a checked `agent-key` flag. Called once, because stdin can be read only once.
+/// Files are preferred over `--agent-key`: arguments show up in `ps`.
+fn read_agent_key(flags: &mut std::collections::HashMap<String, String>) -> Result<(), String> {
+    let raw = match (flags.remove("agent-key-file"), flags.get("agent-key")) {
+        (Some(f), _) => fs::read_to_string(&f).map_err(|e| format!("cannot read {f}: {e}"))?,
+        (None, Some(k)) => k.clone(),
+        _ => return Ok(()),
+    };
+    let key = clean_agent_key(&raw).ok_or("that is not an agent key (it starts with kba_)")?;
+    flags.insert("agent-key".into(), key);
+    Ok(())
+}
+
+fn clean_agent_key(raw: &str) -> Option<String> {
+    let k = raw.trim();
+    (k.starts_with("kba_") && k.len() > 20 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).then(|| k.to_string())
 }
 
 fn home_dir() -> PathBuf {
@@ -130,7 +172,10 @@ fn resolve_ctx(flags: &std::collections::HashMap<String, String>) -> Ctx {
         pins = vec![Pin { key_id: flags.get("key-id").cloned(), pem }];
     }
     let tenant = flags.get("tenant").cloned().or(cfg.tenant.clone());
-    Ctx { url, cache, pins, tenant }
+    let agent_key = flags.get("agent-key").cloned()
+        .or_else(|| env::var("KITEBIND_AGENT_KEY").ok().and_then(|k| clean_agent_key(&k)))
+        .or(cfg.agent_key.clone());
+    Ctx { url, cache, pins, tenant, agent_key }
 }
 
 // ------------------------------------------------------------------ canonical JSON + Ed25519
@@ -241,13 +286,22 @@ fn load_meta(cache: &Path) -> CacheMeta {
     fs::read_to_string(meta_path(cache)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn atomic_write(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
-        let mut f = fs::File::create(&tmp)?;
+        // created fresh with its final mode, so a secret is never readable by others, not even for a moment
+        let _ = fs::remove_file(&tmp);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(m);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -258,6 +312,11 @@ fn atomic_write(path: &Path, data: &[u8], mode: Option<u32>) -> std::io::Result<
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// An old bundle is still correctly signed, so someone who can replay one could bring back weaker rules.
+fn is_rollback(meta: &CacheMeta, url: &str, key_id: &str, version: Option<u64>) -> bool {
+    meta.url.as_deref() == Some(url) && meta.key_id.as_deref() == Some(key_id) && version.unwrap_or(0) < meta.version.unwrap_or(0)
 }
 
 fn now_iso() -> String {
@@ -289,7 +348,11 @@ fn cmd_sync(ctx: &Ctx, force: bool) -> ExitCode {
         Err(e) => { eprintln!("kite: http client error: {e}"); return ExitCode::from(2); }
     };
     let url = format!("{}/v1/bundle", ctx.url);
-    let mut req = client.get(&url).header("accept", "application/json").header("user-agent", format!("kite/{VERSION}"));
+    let req = client.get(&url).header("accept", "application/json").header("user-agent", format!("kite/{VERSION}"));
+    let mut req = match ctx.authorize(&url, req) {
+        Ok(r) => r,
+        Err(e) => { eprintln!("kite: {e}"); return ExitCode::from(1); }
+    };
     if have_cache {
         if let Some(etag) = &meta.etag {
             req = req.header("if-none-match", etag);
@@ -315,7 +378,10 @@ fn cmd_sync(ctx: &Ctx, force: bool) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !status.is_success() {
-        eprintln!("kite: bundle request returned HTTP {}", status.as_u16());
+        match status.as_u16() {
+            401 => eprintln!("kite: the control plane refused the agent key (HTTP 401). Create a new one in the console under Agents; the last verified rules stay active"),
+            s => eprintln!("kite: bundle request returned HTTP {s}"),
+        }
         return ExitCode::from(1);
     }
     let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
@@ -332,7 +398,12 @@ fn cmd_sync(ctx: &Ctx, force: bool) -> ExitCode {
     };
     match verify_bundle(&bundle, &ctx.pins) {
         VerifyOutcome::Valid { key_id, matched_pin } => {
-            if let Err(e) = atomic_write(&ctx.cache, body.as_bytes(), None) {
+            let version = bundle.get("version").and_then(|v| v.as_u64());
+            if have_cache && is_rollback(&meta, &ctx.url, &key_id, version) {
+                eprintln!("kite: refused bundle v{}: older than the active v{} (possible replay; `kite sync --force` accepts it)", version.unwrap_or(0), meta.version.unwrap_or(0));
+                return ExitCode::from(2);
+            }
+            if let Err(e) = atomic_write(&ctx.cache, body.as_bytes(), Some(0o600)) {
                 eprintln!("kite: cache write failed: {e}");
                 return ExitCode::from(1);
             }
@@ -343,7 +414,7 @@ fn cmd_sync(ctx: &Ctx, force: bool) -> ExitCode {
                 key_id: Some(key_id.clone()),
                 url: Some(ctx.url.clone()),
             };
-            let _ = atomic_write(&meta_path(&ctx.cache), serde_json::to_string_pretty(&new_meta).unwrap().as_bytes(), None);
+            let _ = atomic_write(&meta_path(&ctx.cache), serde_json::to_string_pretty(&new_meta).unwrap().as_bytes(), Some(0o600));
             println!("sync: updated to bundle v{} (key {}, signature OK, pin {}) -> {}",
                 new_meta.version.map(|v| v.to_string()).unwrap_or_default(), key_id, matched_pin, ctx.cache.display());
             if let Some(et) = etag { println!("sync: etag {}", et); }
@@ -412,13 +483,30 @@ fn parse_target(raw: &str, method: &str) -> (String, String, String) {
     }
 }
 
-fn rule_matches(match_obj: &Value, method: &str, host: &str, path: &str) -> bool {
+/// The path as an app is likely to read it: decoded, with "\\", "//", "." and ".." resolved.
+/// Must stay identical to `cleanPath` in the control plane.
+fn clean_path(p: &str) -> String {
+    let decoded = waf::percent_decode(&waf::percent_decode(p)).replace('\\', "/");
+    let mut out: Vec<&str> = Vec::new();
+    for x in decoded.split('/') {
+        match x { "" | "." => {} ".." => { out.pop(); } _ => out.push(x) }
+    }
+    let dir = !out.is_empty() && matches!(decoded.rsplit('/').next(), Some("" | "." | ".."));
+    format!("/{}{}", out.join("/"), if dir { "/" } else { "" })
+}
+
+/// `strict` is for allow rules: the path must match both as sent and as resolved, so "/public/../admin" is not let through.
+/// Every other rule matches on either form, in any letter case, so "/%61dmin" and "//Admin" do not slip past "/admin".
+fn rule_matches(match_obj: &Value, method: &str, host: &str, path: &str, strict: bool) -> bool {
     let Some(m) = match_obj.as_object() else { return false };
     if let Some(h) = m.get("host").and_then(|v| v.as_str()) {
-        if !pattern_match(h, host) { return false; }
+        if !pattern_match(&h.to_lowercase(), host.strip_suffix('.').unwrap_or(host)) { return false; }
     }
     if let Some(p) = m.get("path_prefix").and_then(|v| v.as_str()) {
-        if !path.starts_with(p) { return false; }
+        let raw = path.starts_with(p);
+        let hit = if strict { raw && clean_path(path).starts_with(p) }
+            else { raw || clean_path(path).to_lowercase().starts_with(&clean_path(p).to_lowercase()) };
+        if !hit { return false; }
     }
     if let Some(mm) = m.get("method").and_then(|v| v.as_str()) {
         let mm = mm.to_uppercase();
@@ -454,10 +542,13 @@ fn classify_ip(ip: &IpAddr) -> &'static str {
     }
 }
 
-/// NAT-safe bucket scope: public IP as-is; private/LAN collapsed to /24 (v4) or /64 (v6).
+/// Rate-limit bucket: public IPv4 as-is, public IPv6 by /64 (one visitor owns the whole /64), private/LAN by /24 or /64.
 fn bucket_scope_key(ip: &IpAddr) -> String {
     if classify_ip(ip) == "public" {
-        return ip.to_string();
+        return match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => { let s = v6.segments(); format!("net64:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3]) }
+        };
     }
     match ip {
         IpAddr::V4(v4) => {
@@ -589,7 +680,7 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         let mut allowed_by_rule = false;
         for p in &pols {
             let mt = p.get("match").cloned().unwrap_or(Value::Null);
-            if !rule_matches(&mt, &method, &host, &path) { continue; }
+            if !rule_matches(&mt, &method, &host, path_only, p.get("action").and_then(|v| v.as_str()) == Some("allow")) { continue; }
             // geo/asn matchers need geo data we do not have → safe fallback: non-match, never block
             if mt.get("geo").is_some() || mt.get("asn").is_some() {
                 if verbose { println!("  policy[{slug}]: '{}' needs geo/ASN data (unavailable) — safe fallback: skipped", p.get("name").and_then(|v| v.as_str()).unwrap_or("?")); }
@@ -610,8 +701,8 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
                 }
             }
             println!("  policy[{slug}]: HIT '{name}' -> {action} (status {status}, private_ip_mode={mode})");
-            if action == "block" { decision = "block"; blocked = true; }
-            else if action == "challenge" { decision = "challenge"; blocked = true; }
+            if action == "block" { decision = "block"; blocked = true; break; }
+            else if action == "challenge" { decision = "challenge"; blocked = true; break; }
             else if action == "allow" { decision = "allow"; allowed_by_rule = true; break; }
         }
         // ---- firewall (patterns come from the signed bundle)
@@ -631,7 +722,7 @@ fn cmd_check(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<Strin
         let rls = t.get("rate_limits").and_then(|v| v.as_array()).unwrap_or(&empty);
         for r in rls {
             let mt = r.get("match").cloned().unwrap_or(Value::Null);
-            if rule_matches(&mt, &method, &host, &path) {
+            if rule_matches(&mt, &method, &host, path_only, false) {
                 let limit = r.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
                 let win = r.get("window_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
                 let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -741,7 +832,11 @@ fn cmd_telemetry(ctx: &Ctx, args: &[String], flags: &std::collections::HashMap<S
                 let scope = chunk.iter().find_map(|e| e.scope.clone());
                 let batch: Vec<Value> = chunk.iter().map(|e| serde_json::json!({"k": e.k, "v": e.v, "ts": e.ts})).collect();
                 let body = serde_json::json!({"agent": agent_id, "tenant": tenant, "network_scope": scope, "batch": batch});
-                let resp = client.post(format!("{url}/v1/telemetry")).json(&body).send();
+                let post = match ctx.authorize(&url, client.post(format!("{url}/v1/telemetry")).json(&body)) {
+                    Ok(p) => p,
+                    Err(e) => { eprintln!("telemetry: {e}"); return ExitCode::from(1); }
+                };
+                let resp = post.send();
                 match resp {
                     Ok(r) if r.status().is_success() => {
                         q.drain(0..take);
@@ -785,7 +880,7 @@ fn cmd_status(ctx: &Ctx) -> ExitCode {
             meta.etag.unwrap_or_default(), meta.version.map(|v| v.to_string()).unwrap_or_default(),
             meta.key_id.unwrap_or_default(), meta.fetched_at.unwrap_or_default());
     }
-    println!("status: pins={}", ctx.pins.len());
+    println!("status: pins={} agent_key={}", ctx.pins.len(), if ctx.agent_key.is_some() { "set" } else { "missing" });
     ExitCode::SUCCESS
 }
 
@@ -802,6 +897,7 @@ fn cmd_init(flags: &std::collections::HashMap<String, String>) -> ExitCode {
         cfg.pins = vec![Pin { key_id: flags.get("key-id").cloned(), pem: pem.clone() }];
     }
     if let Some(t) = flags.get("tenant") { cfg.tenant = Some(t.clone()); }
+    if let Some(k) = flags.get("agent-key") { cfg.agent_key = Some(k.clone()); }
     match serde_json::to_string_pretty(&cfg).map(|s| atomic_write(&cfg_path, s.as_bytes(), Some(0o600))) {
         Ok(Ok(())) => { println!("init: wrote {}", cfg_path.display()); ExitCode::SUCCESS }
         _ => { eprintln!("init: write failed"); ExitCode::from(1) }
@@ -842,10 +938,12 @@ USAGE:
               Compact telemetry buffered in a bounded ring buffer (500 events, oldest dropped) and
               flushed in batches with network_scope — safe during control-plane outages.
   kite status [--cache PATH]
-  kite init   [--url URL] [--pubkey-file PATH] [--key-id ID] [--tenant SLUG]
+  kite init   [--url URL] [--pubkey-file PATH] [--key-id ID] [--tenant SLUG] [--agent-key-file PATH]
+              --agent-key-file holds the workspace key from the console (Agents); /dev/stdin works too.
   kite version
 
-ENV: KITEBIND_URL, KITEBIND_CACHE, KITEBIND_PUBKEY, KITEBIND_PUBKEY_FILE, KITEBIND_CONFIG, KITEBIND_KEY_ID
+ENV: KITEBIND_URL, KITEBIND_CACHE, KITEBIND_PUBKEY, KITEBIND_PUBKEY_FILE, KITEBIND_CONFIG,
+     KITEBIND_AGENT_KEY
 
 Exit codes: 0 ok / allowed, 1 request or IO error, 2 verification failure, 3 blocked by local check, 64 usage.
 "#);
@@ -855,8 +953,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() { usage(); return ExitCode::from(64); }
     let cmd = args[0].clone();
-    let (pos, flags) = parse_flags(&args[1..]);
+    let (pos, mut flags) = parse_flags(&args[1..]);
     if flags.contains_key("help") { usage(); return ExitCode::SUCCESS; }
+    if let Err(e) = read_agent_key(&mut flags) { eprintln!("kite: {e}"); return ExitCode::from(1); }
     let ctx = resolve_ctx(&flags);
     match cmd.as_str() {
         "sync" => cmd_sync(&ctx, flags.contains_key("force")),
@@ -880,5 +979,54 @@ fn main() -> ExitCode {
         "version" | "--version" | "-V" => { println!("kite {VERSION}"); ExitCode::SUCCESS }
         "help" | "--help" | "-h" => { usage(); ExitCode::SUCCESS }
         other => { eprintln!("kite: unknown command '{other}'\n"); usage(); ExitCode::from(64) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disguised_paths_do_not_slip_past_a_rule() {
+        let m = json!({"path_prefix": "/admin"});
+        for p in ["/admin", "/%61dmin", "/%2561dmin", "//admin", "/./admin", "/x/../admin", "/ADMIN/users", "/\\admin", "/public/..%2fadmin"] {
+            assert!(rule_matches(&m, "GET", "a.example", p, false), "{p}");
+        }
+        for p in ["/", "/x/admin", "/x/../public", "/public"] { assert!(!rule_matches(&m, "GET", "a.example", p, false), "{p}"); }
+        assert!(rule_matches(&json!({"host": "a.example"}), "GET", "a.example.", "/", false), "trailing dot");
+    }
+    #[test]
+    fn allow_rules_match_only_the_plain_path() {
+        let m = json!({"path_prefix": "/public"});
+        assert!(rule_matches(&m, "GET", "a", "/public/x", true));
+        for p in ["/public/../admin", "/public/%2e%2e/admin", "/%70ublic", "/PUBLIC"] { assert!(!rule_matches(&m, "GET", "a", p, true), "{p}"); }
+    }
+    #[test]
+    fn the_key_only_travels_encrypted() {
+        for u in ["https://k.example", "http://127.0.0.1:9310", "http://localhost:1", "http://[::1]:1"] { assert!(safe_for_secrets(u), "{u}"); }
+        for u in ["http://k.example", "http://127.0.0.1.evil.example", "http://127.0.0.1@evil.example", "ftp://k.example", "k.example"] { assert!(!safe_for_secrets(u), "{u}"); }
+        assert!(clean_agent_key("  kba_abcdefghijklmnopqrstuvwxyz\n").is_some());
+        assert!(clean_agent_key("kba_abcdefghijklmnopq\r\nX-Evil: 1").is_none() && clean_agent_key("other").is_none());
+    }
+    #[test]
+    fn older_bundles_are_refused() {
+        let meta = CacheMeta { version: Some(9), key_id: Some("k".into()), url: Some("https://a".into()), ..Default::default() };
+        assert!(is_rollback(&meta, "https://a", "k", Some(8)) && is_rollback(&meta, "https://a", "k", None));
+        assert!(!is_rollback(&meta, "https://a", "k", Some(9)) && !is_rollback(&meta, "https://a", "rotated", Some(1)) && !is_rollback(&meta, "https://b", "k", Some(1)));
+    }
+    #[test]
+    fn ipv6_visitors_share_a_bucket_per_64() {
+        let k = |s: &str| bucket_scope_key(&s.parse().unwrap());
+        assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff::9"));
+        assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    }
+    #[test]
+    fn secrets_are_written_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = env::temp_dir().join(format!("kite-mode-{}.json", std::process::id()));
+        atomic_write(&f, b"x", Some(0o600)).unwrap();
+        assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_file(&f);
     }
 }

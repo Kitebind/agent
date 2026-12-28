@@ -25,7 +25,8 @@ pub struct Hit {
     pub group: String,
 }
 
-const MAX_INPUT: usize = 8192;
+/// As long as the largest request head `kite serve` reads, so padding cannot push an attack out of view.
+const MAX_INPUT: usize = 65536;
 
 fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
@@ -142,6 +143,10 @@ mod tests {
     fn ignores_clean_requests_off_mode_and_rules_the_tenant_did_not_enable() {
         assert!(run("block", "q=hello").is_none());
         assert!(run("off", "q=forbidden word").is_none());
+    }
+    #[test]
+    fn padding_does_not_hide_an_attack() {
+        assert!(run("block", &format!("a={}&q=forbidden word", "x".repeat(20_000))).is_some());
     }
     #[test]
     fn malformed_encoding_is_kept_as_is() {

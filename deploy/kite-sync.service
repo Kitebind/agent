@@ -7,6 +7,14 @@ After=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/kite sync
 Environment=HOME=/root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

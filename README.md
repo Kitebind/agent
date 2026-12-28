@@ -1,6 +1,6 @@
 # Kitebind agent (`kite` CLI)
 
-Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no auth/admin code.
+Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no admin code.
 
 ## What it owns
 
@@ -27,7 +27,7 @@ Dependencies: `reqwest` (rustls), `serde`/`serde_json`, `ed25519-dalek`, `base64
 ```bash
 cargo build --release
 install -m 0755 target/release/kite /usr/local/bin/kite
-kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem   # once (writes ~/.kitebind/config.json)
+sudo kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem --agent-key-file /dev/stdin   # paste the key, Enter, Ctrl+D
 install -m 0644 deploy/kite-sync.service deploy/kite-sync.timer /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now kite-sync.timer                 # sync every 5 min
 ```
@@ -37,8 +37,8 @@ systemctl daemon-reload && systemctl enable --now kite-sync.timer               
 ## Quick start
 
 ```bash
-# 1) Pin the control plane URL and its Ed25519 public key (PEM from Admin → Signing keys)
-kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem
+# 1) Pin the control plane URL and its public key, and save this server's agent key (console, Agents)
+kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem --agent-key-file agent.key
 
 # 2) Fetch + verify
 kite sync
@@ -50,9 +50,17 @@ kite check GET https://acme.example/admin/settings --tenant acme
 kite check POST https://acme.example/api/login --hits 25
 ```
 
-Config lives at `~/.kitebind/config.json` (0600): `url`, `cache`, `pins[{key_id?, pem}]`, `tenant`.
-Flags/env override it: `--url`, `--pubkey[-file]`, `--key-id`, `--cache`, `--tenant`,
-`KITEBIND_URL`, `KITEBIND_CACHE`, `KITEBIND_PUBKEY_FILE`, `KITEBIND_KEY_ID`.
+Config lives at `~/.kitebind/config.json` (0600): `url`, `cache`, `pins[{key_id?, pem}]`, `tenant`, `agent_key`.
+Flags/env override it: `--url`, `--pubkey[-file]`, `--key-id`, `--cache`, `--tenant`, `--agent-key-file`,
+`KITEBIND_AGENT_KEY`, `KITEBIND_URL`, `KITEBIND_CACHE`, `KITEBIND_PUBKEY_FILE`, `KITEBIND_KEY_ID`.
+
+## Agent key
+
+The control plane gives rules to, and takes reports from, agents that sign in with a workspace key (`kba_...`). The key is sent only over
+HTTPS, or to this machine. Without a valid key the agent keeps enforcing its last verified rules, but gets no changes. Prefer
+`--agent-key-file` (or `/dev/stdin`) over `--agent-key`: command arguments are visible to other users in `ps`.
+
+A bundle older than the active one is refused even when its signature is valid. `kite sync --force` accepts it.
 
 ## Enforce on your server (`kite serve`)
 
@@ -130,6 +138,7 @@ kite telemetry status
 ## Evaluator semantics (matches `Kitebind/core` bundle compiler)
 
 - Policies: ascending `priority`; `match` keys `host` (exact or `*.domain` / `prefix*`), `path_prefix`,
-  `method` (`ANY` ignores). First `block`/`challenge` wins; `allow` short-circuits; `log` continues.
+  `method` (`ANY` ignores). A path matches as sent or as an app would read it (decoded, `//` and `..` resolved, any letter case), so
+  `/%61dmin` does not slip past `/admin`. An `allow` rule needs both forms to match exactly. First `block`/`challenge` wins; `allow` short-circuits; `log` continues.
 - Firewall: path, query, user agent and referrer are percent-decoded twice, lowercased and matched. `monitor` logs, `block` refuses.
 - Rate limits: `limit` per `window_seconds`; `--hits N` simulates the burst size; `N > limit` ⇒ 429.

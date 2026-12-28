@@ -141,7 +141,7 @@ kite telemetry status
 
 `0` ok/allowed · `1` network/IO error · `2` verification failure · `3` blocked by `kite check` · `64` usage.
 
-## Evaluator semantics (matches `Kitebind/core` bundle compiler)
+## Evaluator semantics (matches the bundle compiler in Kitebind/server)
 
 - Policies: ascending `priority`; `match` keys `host` (exact or `*.domain` / `prefix*`), `path_prefix`,
   `method` (`ANY` ignores). A path matches as sent or as an app would read it (decoded, `//` and `..` resolved, any letter case), so

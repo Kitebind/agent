@@ -169,20 +169,44 @@ pub fn cmd_setup(tenant_default: Option<String>, flags: &HashMap<String, String>
         return Err("pass both --challenge-key and --challenge-secret (from Console → Bots)".into());
     }
 
-    // 2) systemd units: keep the bundle fresh and serve running
+    // 2) systemd units: sync timer, forward-auth server and Docker manager — all enabled and started here,
+    //    so nobody has to start them by hand or remember to do it after a reboot
     if have_systemd() && !no_systemd {
         let us = Path::new("/etc/systemd/system");
         write_if_changed(&us.join("kite-sync.service"), &sync_unit(), Some(0o644))?;
         write_if_changed(&us.join("kite-sync.timer"), &sync_timer(), Some(0o644))?;
         write_if_changed(&us.join("kite-serve.service"), &serve_unit(&tenant, &listen, &env_file), Some(0o644))?;
-        run(Command::new("systemctl").arg("daemon-reload"))?;
-        run(Command::new("systemctl").args(["enable", "--now", "kite-sync.timer"]))?;
-        run(Command::new("systemctl").args(["enable", "kite-serve.service"]))?;
-        let _ = run(Command::new("systemctl").args(["restart", "kite-serve.service"])); // picks up new env/listen
         write_if_changed(&us.join("kite-manager.service"), &manager_unit(), Some(0o644))?;
         run(Command::new("systemctl").arg("daemon-reload"))?;
-        run(Command::new("systemctl").args(["enable", "kite-manager.service"]))?;
-        let _ = run(Command::new("systemctl").args(["restart", "kite-manager.service"]));
+        let units = ["kite-sync.timer", "kite-serve.service", "kite-manager.service"];
+        for unit in units {
+            run(Command::new("systemctl").args(["enable", unit]))?;
+        }
+        // restart so new unit files, binaries and settings are picked up, and they are running now
+        run(Command::new("systemctl").args(["restart", "kite-sync.timer", "kite-serve.service", "kite-manager.service"]))?;
+        // never report success for a dead unit: check each one after systemd had a moment to start it
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let mut dead: Vec<&str> = Vec::new();
+        for unit in units {
+            let ok = Command::new("systemctl").args(["is-active", "--quiet", unit]).status().map(|s| s.success()).unwrap_or(false);
+            if !ok { dead.push(unit); }
+        }
+        // the Docker manager can only run where Docker is; installing Docker is the installer's job,
+        // so warn about it here instead of failing the rest of setup
+        let docker = Path::new("/var/run/docker.sock").exists();
+        let (fatal, warned): (Vec<&str>, Vec<&str>) = dead.iter().partition(|u| docker || **u != "kite-manager.service");
+        if !fatal.is_empty() {
+            let mut detail = String::new();
+            for unit in &dead {
+                if let Ok(s) = run(Command::new("systemctl").args(["status", "--no-pager", "-n", "6", unit])) {
+                    detail.push_str(&format!("\n--- {unit}\n{s}"));
+                }
+            }
+            return Err(format!("systemd services did not stay running: {}{detail}", fatal.join(", ")));
+        }
+        for unit in warned {
+            done.push(format!("{unit} enabled (starts once Docker is running: install Docker Engine, then `systemctl restart {unit}`)"));
+        }
         done.push("systemd: kite-manager.service (Docker), kite-sync.timer and kite-serve.service enabled and running".into());
     } else if !no_systemd {
         done.push("no systemd on this host — start `kite serve` and `kite sync` from your init system".into());

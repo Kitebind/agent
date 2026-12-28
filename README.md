@@ -22,12 +22,15 @@ cargo build --release          # -> target/release/kite
 
 Dependencies: `reqwest` (rustls), `serde`/`serde_json`, `ed25519-dalek`, `base64`, `regex`. No OpenSSL needed.
 
+`--url` is your own Kitebind core server. The agent sends its key over HTTPS, or over plain HTTP only to this machine
+or a private network address typed as an IP (for example `http://192.168.1.10:8080` on a home network).
+
 ## Install on this host
 
 ```bash
 cargo build --release
 install -m 0755 target/release/kite /usr/local/bin/kite
-sudo kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem --agent-key-file /dev/stdin   # paste the key, Enter, Ctrl+D
+sudo kite init --url https://kitebind.example.com --pubkey-file kitebind-pubkey.pem --agent-key-file /dev/stdin   # paste the key, Enter, Ctrl+D
 install -m 0644 deploy/kite-sync.service deploy/kite-sync.timer /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now kite-sync.timer                 # sync every 5 min
 ```
@@ -38,7 +41,7 @@ systemctl daemon-reload && systemctl enable --now kite-sync.timer               
 
 ```bash
 # 1) Pin the control plane URL and its public key, and save this server's agent key (console, Agents)
-kite init --url https://staging.kitebind.dev --pubkey-file kitebind-pubkey.pem --agent-key-file agent.key
+kite init --url https://kitebind.example.com --pubkey-file kitebind-pubkey.pem --agent-key-file agent.key
 
 # 2) Fetch + verify
 kite sync
@@ -127,7 +130,7 @@ and `kite verify` keep working from the cache. Telemetry is buffered in a bounde
 
 ```bash
 kite telemetry record req.total=10 req.blocked=2 --tenant acme --scope auto --ip 192.168.1.20
-kite telemetry flush --url https://staging.kitebind.dev      # compact batches, keeps buffer on failure
+kite telemetry flush --url https://kitebind.example.com      # compact batches, keeps buffer on failure
 kite telemetry status
 ```
 

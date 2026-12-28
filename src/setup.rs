@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn extra_paths_are_exempted_with_not_path() {
         let ex = clean_paths("/challenge/v1/api.js,/v1/bundle");
-        let s = render_snippet("staging.kitebind.dev", "127.0.0.1:9310", "127.0.0.1:9320", &ex);
+        let s = render_snippet("kitebind.example.com", "127.0.0.1:9310", "127.0.0.1:9320", &ex);
         assert!(s.contains("@kb_needs_auth not path /challenge/v1/api.js /v1/bundle"));
         assert!(s.contains("forward_auth @kb_needs_auth 127.0.0.1:9320"));
         assert!(clean_paths("evil;rm,relative,/a`b,/a\\b").is_empty());

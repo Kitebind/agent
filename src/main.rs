@@ -65,7 +65,7 @@ impl Ctx {
         let Some(key) = &self.agent_key else {
             return Err("no agent key: create one in the console under Agents, then run `kite init --agent-key-file FILE`".into());
         };
-        if !safe_for_secrets(url) { return Err(format!("refusing to send the agent key to {url}: use https")); }
+        if !safe_for_secrets(url) { return Err(format!("refusing to send the agent key to {url}: use https (plain http works only for this machine or a private IP address)")); }
         Ok(req.bearer_auth(key))
     }
 }
@@ -74,7 +74,17 @@ fn safe_for_secrets(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else { return false };
     match u.scheme() {
         "https" => true,
-        "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        // Plain HTTP only to this machine or a private network address, typed as an IP: a self-hosted core on your LAN.
+        // Names stay HTTPS-only, because anyone who can answer DNS for a name could collect the key.
+        "http" => match u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']')) {
+            Some("localhost") => true,
+            Some(h) => match h.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+                Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+                Err(_) => false,
+            },
+            None => false,
+        },
         _ => false,
     }
 }
@@ -1004,8 +1014,8 @@ mod tests {
     }
     #[test]
     fn the_key_only_travels_encrypted() {
-        for u in ["https://k.example", "http://127.0.0.1:9310", "http://localhost:1", "http://[::1]:1"] { assert!(safe_for_secrets(u), "{u}"); }
-        for u in ["http://k.example", "http://127.0.0.1.evil.example", "http://127.0.0.1@evil.example", "ftp://k.example", "k.example"] { assert!(!safe_for_secrets(u), "{u}"); }
+        for u in ["https://k.example", "http://127.0.0.1:9310", "http://localhost:1", "http://[::1]:1", "http://192.168.1.10:8080", "http://10.0.0.5", "http://172.20.0.2:8080", "http://[fd12::1]:8080"] { assert!(safe_for_secrets(u), "{u}"); }
+        for u in ["http://k.example", "http://127.0.0.1.evil.example", "http://127.0.0.1@evil.example", "ftp://k.example", "k.example", "http://203.0.113.9", "http://172.32.0.1", "http://192.168.1.10.evil.example", "http://[2001:db8::1]"] { assert!(!safe_for_secrets(u), "{u}"); }
         assert!(clean_agent_key("  kba_abcdefghijklmnopqrstuvwxyz\n").is_some());
         assert!(clean_agent_key("kba_abcdefghijklmnopq\r\nX-Evil: 1").is_none() && clean_agent_key("other").is_none());
     }

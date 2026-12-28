@@ -680,7 +680,7 @@ mod tests {
     }
     #[test]
     fn challenge_page_is_a_self_solving_interstitial() {
-        let page = challenge_page("https://staging.kitebind.dev", "kbs_demo", "acme.example");
+        let page = challenge_page("https://kitebind.example.com", "kbs_demo", "acme.example");
         assert!(page.contains("Checking your browser") && page.contains("@keyframes spin"), "spinner interstitial");
         assert!(page.contains("auto: true"), "solves automatically without a click");
         assert!(page.contains("&lt;script&gt;") == false && page.contains("acme.example"), "host shown");

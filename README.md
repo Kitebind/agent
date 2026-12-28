@@ -3,7 +3,7 @@
 > This repository is published automatically from Kitebind's main repository. Changes pushed here directly are not kept;
 > issues and pull requests are welcome and are applied upstream.
 
-Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no admin code.
+Edge agent written in **Rust (Cargo)**, source-available under the Kitebind License. No Go, no secrets, no admin code.
 
 ## What it owns
 
@@ -148,3 +148,8 @@ kite telemetry status
   `/%61dmin` does not slip past `/admin`. An `allow` rule needs both forms to match exactly. First `block`/`challenge` wins; `allow` short-circuits; `log` continues.
 - Firewall: path, query, user agent and referrer are percent-decoded twice, lowercased and matched. `monitor` logs, `block` refuses.
 - Rate limits: `limit` per `window_seconds`; `--hits N` simulates the burst size; `N > limit` ⇒ 429.
+
+## License
+
+[Kitebind License 1.0](LICENSE): free for personal and business use, including in production. Not for military
+use, and not to be sold as a hosted service. Source-available, not open source.

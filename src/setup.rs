@@ -116,6 +116,12 @@ fn serve_unit(tenant: &str, listen: &str, env_file: &str) -> String {
     )
 }
 
+/// The Docker manager runs as root: it drives Docker, which is root-equivalent anyway.
+fn manager_unit() -> String {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "/root".into());
+    format!("[Unit]\nDescription=Kitebind agent — Docker manager (kite manage)\nWants=network-online.target docker.service\nAfter=network-online.target docker.service\n\n[Service]\nType=simple\nEnvironment=HOME={home}\nExecStart=/usr/local/bin/kite manage\nRestart=always\nRestartSec=5\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=multi-user.target\n")
+}
+
 fn upsert_env_keys(path: &Path, pairs: &[(&str, String)]) -> Result<(), String> {
     let mut lines: Vec<String> = fs::read_to_string(path).unwrap_or_default().lines().map(|s| s.to_string()).collect();
     for (k, v) in pairs {
@@ -173,7 +179,11 @@ pub fn cmd_setup(tenant_default: Option<String>, flags: &HashMap<String, String>
         run(Command::new("systemctl").args(["enable", "--now", "kite-sync.timer"]))?;
         run(Command::new("systemctl").args(["enable", "kite-serve.service"]))?;
         let _ = run(Command::new("systemctl").args(["restart", "kite-serve.service"])); // picks up new env/listen
-        done.push("systemd: kite-sync.timer + kite-serve.service enabled and running".into());
+        write_if_changed(&us.join("kite-manager.service"), &manager_unit(), Some(0o644))?;
+        run(Command::new("systemctl").arg("daemon-reload"))?;
+        run(Command::new("systemctl").args(["enable", "kite-manager.service"]))?;
+        let _ = run(Command::new("systemctl").args(["restart", "kite-manager.service"]));
+        done.push("systemd: kite-manager.service (Docker), kite-sync.timer and kite-serve.service enabled and running".into());
     } else if !no_systemd {
         done.push("no systemd on this host — start `kite serve` and `kite sync` from your init system".into());
     }

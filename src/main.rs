@@ -7,6 +7,7 @@
 
 mod serve;
 mod setup;
+mod docker;
 mod waf;
 
 use std::env;
@@ -916,9 +917,15 @@ fn cmd_init(flags: &std::collections::HashMap<String, String>) -> ExitCode {
 
 // ------------------------------------------------------------------ CLI
 fn usage() {
-    println!(r#"kite {VERSION} — Kitebind edge agent
+    println!(r#"kite {VERSION} — Kitebind agent: runs and manages the Docker containers on this server, and protects its sites
 
 USAGE:
+  kite manage [--data-dir /var/lib/kitebind] [--proxy auto|host|container|off] [--once]
+              The Docker manager (run by kite-manager.service). Polls the console for a signed plan, deploys
+              its apps with Docker Compose (Dokploy templates work), routes their domains through Caddy (the
+              host's, or a kite-proxy container on ports 80/443; KITE_PROXY or --proxy picks one), runs
+              actions such as restart or logs, and
+              reports this machine and every container on it. Apps live in DATA/apps/<name>/{{code,files}}.
   kite sync   [--url URL] [--pubkey-file PEM|--pubkey PEM] [--key-id ID] [--cache PATH] [--force]
               Fetch /v1/bundle with If-None-Match (ETag), verify Ed25519 signature against the pinned
               public key, atomically update the cache; invalid signature leaves the cache untouched.
@@ -937,7 +944,7 @@ USAGE:
   kite setup  [--site HOST[,HOST2]] [--upstream HOST:PORT] [--tenant SLUG] [--listen 127.0.0.1:9320]
               [--challenge-key kbs_... --challenge-secret kbsec_...] [--exempt /a,/b]
               [--caddyfile /etc/caddy/Caddyfile] [--snippets /etc/kitebind/agent] [--no-systemd] [--no-reload]
-              Configure this server in one go: systemd units (kite-sync.timer + kite-serve), the challenge
+              Configure this server in one go: systemd units (kite-manager, kite-sync.timer, kite-serve), the challenge
               credentials file, and a Caddy site snippet with forward_auth in front of --site (validated,
               reloaded, rolled back if Caddy rejects it). Needs root.
   kite disable --site HOST[,HOST2]
@@ -983,6 +990,10 @@ fn main() -> ExitCode {
         "disable" | "unsetup" => match setup::cmd_disable(&flags) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("kite disable: {e}"); ExitCode::from(1) }
+        },
+        "manage" => match docker::cmd_manage(&ctx, &flags) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("kite manage: {e}"); ExitCode::from(1) }
         },
         "telemetry" => cmd_telemetry(&ctx, &pos, &flags),
         "init" => cmd_init(&flags),

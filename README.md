@@ -3,9 +3,48 @@
 > This repository is published automatically from Kitebind's main repository. Changes pushed here directly are not kept;
 > issues and pull requests are welcome and are applied upstream.
 
-Edge agent written in **Rust (Cargo)**, source-available under the Kitebind License. No Go, no secrets, no admin code.
+The agent that runs your server, written in **Rust (Cargo)**, source-available under the Kitebind License. No Go, no
+secrets, no admin code.
 
-## What it owns
+`kite` is first of all the **Docker manager** of its machine. It deploys the apps you choose in the console, keeps them
+running, routes their domains through Caddy, and reports every container on the machine, the ones you started yourself
+included, so you can start, stop, restart, remove them and read their logs from the console. It also protects the
+server's sites with the firewall and bot check.
+
+## Docker management (`kite manage`)
+
+```bash
+sudo kite manage                     # what the kite-manager service runs
+kite manage --once                   # one round, then exit
+kite manage --proxy container        # auto (default), host, container or off; or KITE_PROXY
+kite manage --data-dir /srv/kite     # default /var/lib/kitebind as root, else ~/.kitebind/manager
+```
+
+Every 5 seconds it fetches `GET /v1/agent/plan` (with `If-None-Match`) and acts on it:
+
+- **The plan is signed and bound to this server.** It is checked against the pinned key, like the rules bundle, and
+  must name this agent (the SHA-256 of its key) and be newer than the last one applied. Anything else is refused and
+  nothing changes. The server never connects to the agent: there is no port to open.
+- **Apps** are Docker Compose projects named `kb-<app>`, kept in `<data>/apps/<app>/`: `code/docker-compose.yml`, `.env`
+  next to it, and `files/` for the files a template mounts (referenced as `../files/...`, as Dokploy does). A path that
+  leaves the app's folder is refused. A new version of an app means `docker compose up -d --remove-orphans`; a stopped
+  app means `docker compose stop`. A failed deploy is retried after a minute and its output goes to the console.
+- **Domains**: each routed service is published on `127.0.0.1:<port>` only (`docker-compose.kitebind.json`, an override
+  next to the compose file) and Caddy proxies the domain to it, with a certificate for real domains and plain HTTP for
+  `*.sslip.io` names. With Caddy on the host, kite writes `/etc/caddy/kitebind-apps.caddy` and imports it, once there is
+  a route; otherwise it runs Caddy itself as the `kite-proxy` container (host network). Extra sites can go in
+  `<data>/proxy/sites/*.caddy` (the installer puts the console there in an all-in-one install).
+- **Actions** from the console come in the plan once, expire after 10 minutes, and run as plain `docker` and
+  `docker compose` commands with checked names: start, stop, restart, remove and logs for any container; redeploy
+  (pull and recreate), restart, logs and remove for apps. An app leaves the server only by an explicit remove; one that
+  just disappears from the plan is left running.
+- **Reports** (`POST /v1/agent/report`): the machine (OS, CPU, memory, disk, Docker and Compose versions, IP), every
+  container with its CPU and memory, the state of each app, and the results of actions.
+
+State lives in `<data>/manager.json`. kite needs to reach the Docker socket, so it runs as root, like Docker itself:
+whoever controls your console controls the containers on your servers.
+
+## Commands
 
 - `kite sync` — ETag `/v1/bundle` client: sends `If-None-Match`, handles `304 Not Modified`, verifies the
   Ed25519 signature against the **pinned** public key (and optional `key_id` pin), then atomically
@@ -13,7 +52,8 @@ Edge agent written in **Rust (Cargo)**, source-available under the Kitebind Lice
 - `kite verify` — offline signature verification of the cached/given bundle.
 - `kite serve` — enforces rules, rate limits and the firewall for a reverse proxy, on `127.0.0.1:9320`.
 - `kite check` — local dry-run policy + rate-limit + firewall evaluator (exit 3 when the request would be blocked).
-- `kite setup` / `kite disable` — one command to configure the host: systemd units (`kite-sync.timer`, `kite-serve`), a Caddy `forward_auth`
+- `kite manage` — the Docker manager (above).
+- `kite setup` / `kite disable` — one command to configure the host: systemd units (`kite-manager`, `kite-sync.timer`, `kite-serve`), a Caddy `forward_auth`
   snippet for `--site` (validated and rolled back on error), reload. No hand-editing units or Caddyfiles.
 - `kite status` / `kite init` / `kite version`.
 

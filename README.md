@@ -1,5 +1,8 @@
 # Kitebind agent (`kite` CLI)
 
+> This repository is published automatically from Kitebind's main repository. Changes pushed here directly are not kept;
+> issues and pull requests are welcome and are applied upstream.
+
 Open-source-ready edge agent written in **Rust (Cargo)**. No Go, no secrets, no admin code.
 
 ## What it owns

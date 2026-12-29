@@ -8,7 +8,8 @@
 //! last plan applied. Nothing in a plan runs on the host except through `docker` and `docker compose`.
 //!
 //! An app runs on Docker's default runtime (runc) unless its plan names another one Docker on this server knows, such
-//! as youki (`kitebind-install youki` adds it). kite never installs a runtime itself: it only asks Docker for one.
+//! as Drift, Kitebind's runtime based on youki (`kitebind-install drift` adds it). kite never installs a runtime itself:
+//! it only asks Docker for one.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,7 +32,8 @@ const HOST_CADDYFILE: &str = "/etc/caddy/Caddyfile";
 const HOST_APPS_FILE: &str = "/etc/caddy/kitebind-apps.caddy";
 const MAX_OUTPUT: usize = 256 * 1024;
 /// Container runtimes an app may ask for, besides Docker's default.
-const RUNTIMES: &[&str] = &["runc", "youki"];
+// youki: what consoles before Drift asked for, still run if the server's Docker has it
+const RUNTIMES: &[&str] = &["runc", "drift", "youki"];
 
 // ------------------------------------------------------------------ the plan
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -484,7 +486,7 @@ pub fn override_file(routes: &[Route], runtime: &str, services: &[String]) -> Op
     Some(serde_json::to_string_pretty(&json!({ "services": out })).unwrap())
 }
 
-/// Docker's default runtime and every runtime it knows (runc, and youki once added), from `docker info`.
+/// Docker's default runtime and every runtime it knows (runc, and drift once added), from `docker info`.
 fn docker_runtimes() -> (String, Vec<String>) {
     let out = crate::setup::run(Command::new("docker").args(["info", "--format", "{{.DefaultRuntime}} {{range $k, $v := .Runtimes}}{{$k}} {{end}}"])).unwrap_or_default();
     parse_runtimes(&out)
@@ -653,17 +655,17 @@ mod tests {
     }
     #[test]
     fn a_runtime_applies_to_every_service() {
-        let o = override_file(&[route("a.example.com", "/", false, true, "web", 80, 20000)], "youki", &["db".into(), "web".into()]).unwrap();
+        let o = override_file(&[route("a.example.com", "/", false, true, "web", 80, 20000)], "drift", &["db".into(), "web".into()]).unwrap();
         let v: Value = serde_json::from_str(&o).unwrap();
-        assert_eq!(v, json!({ "services": { "db": { "runtime": "youki" }, "web": { "ports": ["127.0.0.1:20000:80"], "runtime": "youki" } } }));
-        let only = override_file(&[], "youki", &["worker".into()]).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&only).unwrap(), json!({ "services": { "worker": { "runtime": "youki" } } }));
+        assert_eq!(v, json!({ "services": { "db": { "runtime": "drift" }, "web": { "ports": ["127.0.0.1:20000:80"], "runtime": "drift" } } }));
+        let only = override_file(&[], "drift", &["worker".into()]).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&only).unwrap(), json!({ "services": { "worker": { "runtime": "drift" } } }));
     }
     #[test]
     fn runtimes_from_docker_info() {
-        assert_eq!(parse_runtimes("runc io.containerd.runc.v2 runc youki \n"), ("runc".into(), vec!["io.containerd.runc.v2".into(), "runc".into(), "youki".into()]));
+        assert_eq!(parse_runtimes("runc io.containerd.runc.v2 runc drift \n"), ("runc".into(), vec!["drift".into(), "io.containerd.runc.v2".into(), "runc".into()]));
         assert_eq!(parse_runtimes(""), (String::new(), vec![]));
-        assert_eq!(parse_runtimes("runc runc {{bad}} youki").1, vec!["runc".to_string(), "youki".to_string()]);
+        assert_eq!(parse_runtimes("runc runc {{bad}} drift").1, vec!["drift".to_string(), "runc".to_string()]);
     }
     #[test]
     fn only_signed_plans_for_this_agent_are_accepted() {
@@ -688,9 +690,11 @@ mod tests {
         let mut bad = body(&me, "2026-12-28T10:00:00.000Z");
         bad["apps"][0]["files"] = json!([{ "path": "../../etc/cron.d/x", "content": "" }]);
         assert!(accept_plan(&sign(bad), &ctx, None).is_err());
-        let mut youki = body(&me, "2026-12-28T10:00:00.000Z");
-        youki["apps"][0]["runtime"] = json!("youki");
-        assert_eq!(accept_plan(&sign(youki), &ctx, None).unwrap().apps[0].runtime, "youki");
+        let mut drift = body(&me, "2026-12-28T10:00:00.000Z");
+        drift["apps"][0]["runtime"] = json!("drift");
+        assert_eq!(accept_plan(&sign(drift.clone()), &ctx, None).unwrap().apps[0].runtime, "drift");
+        drift["apps"][0]["runtime"] = json!("youki");
+        assert_eq!(accept_plan(&sign(drift), &ctx, None).unwrap().apps[0].runtime, "youki", "an older console's youki still runs");
         let mut odd = body(&me, "2026-12-28T10:00:00.000Z");
         odd["apps"][0]["runtime"] = json!("/tmp/evil");
         assert!(accept_plan(&sign(odd), &ctx, None).unwrap_err().contains("runtime"));

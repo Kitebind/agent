@@ -29,11 +29,11 @@ Every 5 seconds it fetches `GET /v1/agent/plan` (with `If-None-Match`) and acts 
   next to it, and `files/` for the files a template mounts (referenced as `../files/...`, as Dokploy does). A path that
   leaves the app's folder is refused. A new version of an app means `docker compose up -d --remove-orphans`; a stopped
   app means `docker compose stop`. A failed deploy is retried after a minute and its output goes to the console.
-- **Container runtime**: an app runs on Docker's default runtime unless its plan names `"runtime": "youki"` (or
-  `"runc"`; nothing else is accepted). kite then sets `runtime:` on every service of the app in its override, after
-  checking that Docker on this server lists that runtime (`docker info`); if it doesn't, the deploy fails with a message
-  and the running containers are left alone. kite never installs a runtime: `kitebind-install youki` adds youki to
-  Docker.
+- **Container runtime**: an app runs on Docker's default runtime unless its plan names `"runtime": "drift"` (or
+  `"runc"`, or `"youki"` from consoles before Drift; nothing else is accepted). kite then sets `runtime:` on every
+  service of the app in its override, after checking that Docker on this server lists that runtime (`docker info`); if
+  it doesn't, the deploy fails with a message and the running containers are left alone. kite never installs a
+  runtime: `kitebind-install drift` adds [Drift](https://github.com/Kitebind/drift) to Docker.
 - **Domains**: each routed service is published on `127.0.0.1:<port>` only (`docker-compose.kitebind.json`, an override
   next to the compose file, which also carries the runtime) and Caddy proxies the domain to it, with a certificate for real domains and plain HTTP for
   `*.sslip.io` names. With Caddy on the host, kite writes `/etc/caddy/kitebind-apps.caddy` and imports it, once there is

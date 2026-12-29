@@ -6,6 +6,9 @@
 //!
 //! A plan is accepted only if it is signed by a pinned key, was made for this agent's key, and is not older than the
 //! last plan applied. Nothing in a plan runs on the host except through `docker` and `docker compose`.
+//!
+//! An app runs on Docker's default runtime (runc) unless its plan names another one Docker on this server knows, such
+//! as youki (`kitebind-install youki` adds it). kite never installs a runtime itself: it only asks Docker for one.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +30,8 @@ const PROXY_IMAGE: &str = "caddy:2-alpine";
 const HOST_CADDYFILE: &str = "/etc/caddy/Caddyfile";
 const HOST_APPS_FILE: &str = "/etc/caddy/kitebind-apps.caddy";
 const MAX_OUTPUT: usize = 256 * 1024;
+/// Container runtimes an app may ask for, besides Docker's default.
+const RUNTIMES: &[&str] = &["runc", "youki"];
 
 // ------------------------------------------------------------------ the plan
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -60,6 +65,9 @@ pub struct AppSpec {
     pub files: Vec<FileSpec>,
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// The OCI runtime for every container of the app: empty for Docker's default, or one of RUNTIMES.
+    #[serde(default)]
+    pub runtime: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -97,6 +105,7 @@ pub fn accept_plan(raw: &Value, ctx: &Ctx, last_issued: Option<&str>) -> Result<
     }
     for a in &plan.apps {
         if !valid_slug(&a.slug) { return Err(format!("bad app name {:?}", a.slug)); }
+        if !a.runtime.is_empty() && !RUNTIMES.contains(&a.runtime.as_str()) { return Err(format!("unknown container runtime {:?}", a.runtime)); }
         for f in &a.files { safe_rel_path(&f.path)?; }
         for r in &a.routes { if !valid_host(&r.host) || !r.path.starts_with('/') || r.path.contains(char::is_whitespace) || r.path.contains(['{', '}']) { return Err(format!("bad route {} {}", r.host, r.path)); } }
     }
@@ -225,16 +234,31 @@ impl Manager {
         fs::create_dir_all(&code).map_err(|e| format!("create {}: {e}", code.display()))?;
         put(&code.join("docker-compose.yml"), &a.compose, 0o644)?;
         put(&code.join(".env"), &format!("{}\n", a.env.trim_end()), 0o600)?;
-        let over = code.join("docker-compose.kitebind.json");
-        match override_file(&a.routes) {
-            Some(text) => put(&over, &text, 0o644)?,
-            None => { let _ = fs::remove_file(&over); }
-        }
         for f in &a.files {
             let p = dir.join("files").join(safe_rel_path(&f.path)?);
             put(&p, &f.content, 0o644)?;
         }
+        let services = if a.runtime.is_empty() { vec![] } else {
+            if !docker_runtimes().1.iter().any(|r| r == &a.runtime) {
+                return Err(format!("this app is set to run on {}, which Docker on this server doesn't have. Add it with `sudo kitebind-install {}` on this server, or switch the app back to Docker's default runtime in the console.", a.runtime, a.runtime));
+            }
+            self.compose_services(&a.slug)?
+        };
+        let over = code.join("docker-compose.kitebind.json");
+        match override_file(&a.routes, &a.runtime, &services) {
+            Some(text) => put(&over, &text, 0o644)?,
+            None => { let _ = fs::remove_file(&over); }
+        }
         Ok(())
+    }
+
+    /// The services of the app's own compose file, without kite's override.
+    fn compose_services(&self, slug: &str) -> Result<Vec<String>, String> {
+        let dir = self.app_dir(slug).join("code");
+        let mut c = Command::new("docker");
+        c.current_dir(&dir).args(["compose", "-p", &project(slug), "-f", "docker-compose.yml", "--env-file", ".env", "config", "--services"]);
+        let out = crate::setup::run(&mut c).map_err(|e| format!("cannot read the compose file: {}", last_lines(&e, 5)))?;
+        Ok(out.lines().map(str::trim).filter(|s| valid_target(s)).map(str::to_string).collect())
     }
 
     /// Bring one app to what the plan says. Returns true when something was done.
@@ -443,16 +467,35 @@ fn health_of(status: &str) -> &'static str {
     if status.contains("(healthy)") { "healthy" } else if status.contains("(unhealthy)") { "unhealthy" } else if status.contains("health: starting") { "starting" } else { "" }
 }
 
-/// Publishes each routed service on 127.0.0.1 only, where the proxy reaches it. JSON is valid YAML for Compose.
-pub fn override_file(routes: &[Route]) -> Option<String> {
-    if routes.is_empty() { return None; }
-    let mut services: BTreeMap<String, Vec<String>> = BTreeMap::new();
+/// kite's additions to the app's compose file: each routed service published on 127.0.0.1 only, where the proxy
+/// reaches it, and with a runtime, that runtime for every service. JSON is valid YAML for Compose.
+pub fn override_file(routes: &[Route], runtime: &str, services: &[String]) -> Option<String> {
+    let mut out: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
     let mut seen = HashSet::new();
     for r in routes {
-        if seen.insert((r.service.clone(), r.port)) { services.entry(r.service.clone()).or_default().push(format!("127.0.0.1:{}:{}", r.host_port, r.port)); }
+        if !seen.insert((r.service.clone(), r.port)) { continue; }
+        let ports = out.entry(r.service.clone()).or_default().entry("ports").or_insert_with(|| json!([]));
+        if let Some(p) = ports.as_array_mut() { p.push(json!(format!("127.0.0.1:{}:{}", r.host_port, r.port))); }
     }
-    let svc: serde_json::Map<String, Value> = services.into_iter().map(|(k, v)| (k, json!({ "ports": v }))).collect();
-    Some(serde_json::to_string_pretty(&json!({ "services": svc })).unwrap())
+    if !runtime.is_empty() {
+        for s in services { out.entry(s.clone()).or_default().insert("runtime".into(), json!(runtime)); }
+    }
+    if out.is_empty() { return None; }
+    Some(serde_json::to_string_pretty(&json!({ "services": out })).unwrap())
+}
+
+/// Docker's default runtime and every runtime it knows (runc, and youki once added), from `docker info`.
+fn docker_runtimes() -> (String, Vec<String>) {
+    let out = crate::setup::run(Command::new("docker").args(["info", "--format", "{{.DefaultRuntime}} {{range $k, $v := .Runtimes}}{{$k}} {{end}}"])).unwrap_or_default();
+    parse_runtimes(&out)
+}
+fn parse_runtimes(out: &str) -> (String, Vec<String>) {
+    let mut words = out.split_whitespace().filter(|w| w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+    let default = words.next().unwrap_or_default().to_string();
+    let mut all: Vec<String> = words.map(str::to_string).collect();
+    all.sort();
+    all.dedup();
+    (default, all)
 }
 
 /// Caddy site blocks for the app routes, grouped by host, longest path first.
@@ -528,12 +571,14 @@ fn machine() -> Value {
         .and_then(|o| o.lines().nth(1).map(|l| l.split_whitespace().filter_map(|x| x.parse::<u64>().ok()).collect::<Vec<_>>()))
         .unwrap_or_default();
     let ver = |args: &[&str]| crate::setup::run(Command::new("docker").args(args)).ok().map(|s| s.lines().next().unwrap_or("").trim().to_string());
+    let (default_runtime, runtimes) = if which("docker") { docker_runtimes() } else { (String::new(), vec![]) };
     json!({
         "hostname": read("/proc/sys/kernel/hostname").trim(),
         "os": os, "arch": std::env::consts::ARCH, "kernel": read("/proc/sys/kernel/osrelease").trim(),
         "kite": env!("CARGO_PKG_VERSION"),
         "docker": if which("docker") { ver(&["version", "--format", "{{.Server.Version}}"]) } else { None },
         "compose": if which("docker") { ver(&["compose", "version", "--short"]) } else { None },
+        "runtimes": runtimes, "default_runtime": default_runtime,
         "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
         "memory_bytes": total, "memory_used_bytes": total.saturating_sub(avail),
         "disk_bytes": disk.first(), "disk_used_bytes": disk.get(1),
@@ -601,10 +646,24 @@ mod tests {
     }
     #[test]
     fn routed_services_are_published_on_localhost_only() {
-        let o = override_file(&[route("a.example.com", "/", false, true, "web", 80, 20000), route("b.example.com", "/", false, true, "web", 80, 20000)]).unwrap();
+        let o = override_file(&[route("a.example.com", "/", false, true, "web", 80, 20000), route("b.example.com", "/", false, true, "web", 80, 20000)], "", &["web".into(), "db".into()]).unwrap();
         let v: Value = serde_json::from_str(&o).unwrap();
-        assert_eq!(v["services"]["web"]["ports"], json!(["127.0.0.1:20000:80"]));
-        assert!(override_file(&[]).is_none());
+        assert_eq!(v, json!({ "services": { "web": { "ports": ["127.0.0.1:20000:80"] } } }));
+        assert!(override_file(&[], "", &[]).is_none());
+    }
+    #[test]
+    fn a_runtime_applies_to_every_service() {
+        let o = override_file(&[route("a.example.com", "/", false, true, "web", 80, 20000)], "youki", &["db".into(), "web".into()]).unwrap();
+        let v: Value = serde_json::from_str(&o).unwrap();
+        assert_eq!(v, json!({ "services": { "db": { "runtime": "youki" }, "web": { "ports": ["127.0.0.1:20000:80"], "runtime": "youki" } } }));
+        let only = override_file(&[], "youki", &["worker".into()]).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&only).unwrap(), json!({ "services": { "worker": { "runtime": "youki" } } }));
+    }
+    #[test]
+    fn runtimes_from_docker_info() {
+        assert_eq!(parse_runtimes("runc io.containerd.runc.v2 runc youki \n"), ("runc".into(), vec!["io.containerd.runc.v2".into(), "runc".into(), "youki".into()]));
+        assert_eq!(parse_runtimes(""), (String::new(), vec![]));
+        assert_eq!(parse_runtimes("runc runc {{bad}} youki").1, vec!["runc".to_string(), "youki".to_string()]);
     }
     #[test]
     fn only_signed_plans_for_this_agent_are_accepted() {
@@ -629,6 +688,12 @@ mod tests {
         let mut bad = body(&me, "2026-12-28T10:00:00.000Z");
         bad["apps"][0]["files"] = json!([{ "path": "../../etc/cron.d/x", "content": "" }]);
         assert!(accept_plan(&sign(bad), &ctx, None).is_err());
+        let mut youki = body(&me, "2026-12-28T10:00:00.000Z");
+        youki["apps"][0]["runtime"] = json!("youki");
+        assert_eq!(accept_plan(&sign(youki), &ctx, None).unwrap().apps[0].runtime, "youki");
+        let mut odd = body(&me, "2026-12-28T10:00:00.000Z");
+        odd["apps"][0]["runtime"] = json!("/tmp/evil");
+        assert!(accept_plan(&sign(odd), &ctx, None).unwrap_err().contains("runtime"));
     }
     #[test]
     fn sizes_from_docker_stats() {

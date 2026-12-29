@@ -1,6 +1,6 @@
 [package]
 name = "kite"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "Kitebind edge agent: signed bundle sync, Ed25519 verification, local policy/rate-limit evaluation"
 license-file = "LICENSE"
